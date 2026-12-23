@@ -1,11 +1,16 @@
 import { useEffect } from "react";
 
-export function AlertBanner({ type = "error", message, onClose }) {
+export function AlertBanner({
+  type = "error",
+  message,
+  onClose,
+  autoHideMs = 6000,
+}) {
   useEffect(() => {
-    if (!message) return;
-    const timer = setTimeout(() => onClose(), 6000);
+    if (!message || !autoHideMs) return;
+    const timer = setTimeout(() => onClose(), autoHideMs);
     return () => clearTimeout(timer);
-  }, [message, onClose]);
+  }, [message, onClose, autoHideMs]);
 
   if (!message) return null;
 

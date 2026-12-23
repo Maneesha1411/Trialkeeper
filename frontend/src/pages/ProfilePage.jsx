@@ -21,6 +21,7 @@ export function ProfilePage() {
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState("");
   const [saveSuccess, setSaveSuccess] = useState("");
+  const [copiedId, setCopiedId] = useState(false);
 
   const loadProfile = useCallback(async () => {
     setLoading(true);
@@ -85,6 +86,17 @@ export function ProfilePage() {
     setSaveSuccess("");
     setTagError("");
     setSkillTags((prev) => prev.filter((tag) => tag !== tagToRemove));
+  }
+
+  async function handleCopyCandidateId() {
+    if (!profile?.id) return;
+    try {
+      await navigator.clipboard.writeText(String(profile.id));
+      setCopiedId(true);
+      setTimeout(() => setCopiedId(false), 2000);
+    } catch {
+      setCopiedId(false);
+    }
   }
 
   async function handleSubmit(event) {
@@ -186,6 +198,34 @@ export function ProfilePage() {
               style={{ textTransform: "capitalize" }}
             />
           </div>
+
+          {profile.role === "candidate" && (
+            <div className="demo-box" style={{ marginTop: 0 }}>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "var(--space-2)",
+                  flexWrap: "wrap",
+                }}
+              >
+                <strong style={{ color: "var(--color-text)" }}>
+                  Your candidate ID: {profile.id}
+                </strong>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={handleCopyCandidateId}
+                >
+                  {copiedId ? "Copied!" : "Copy"}
+                </button>
+              </div>
+              <p className="form-hint" style={{ marginTop: "var(--space-1)" }}>
+                Give this to your coordinator so they can enrol you in an event.
+              </p>
+            </div>
+          )}
 
           <div className="form-field">
             <label className="form-label" htmlFor="profile-name">

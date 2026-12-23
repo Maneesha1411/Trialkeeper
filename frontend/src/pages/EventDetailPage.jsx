@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { api } from "../api/client";
+import { api, USE_MOCKS } from "../api/client";
 import { AlertBanner } from "../components/AlertBanner";
 import { ConfirmModal } from "../components/ConfirmModal";
 import { EmptyState, ErrorState, LoadingState } from "../components/StatusViews";
@@ -39,6 +39,53 @@ function toMinutes(hhmm) {
 function arraysEqual(a, b) {
   if (a.length !== b.length) return false;
   return a.every((item, idx) => item === b[idx]);
+}
+
+function getNextRoundOrder(roundsList) {
+  if (!roundsList || roundsList.length === 0) return 1;
+  return Math.max(...roundsList.map((r) => Number(r.order) || 0)) + 1;
+}
+
+function getEventDayKey(isoString, timeZone) {
+  try {
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(new Date(isoString));
+  } catch {
+    return isoString.slice(0, 10);
+  }
+}
+
+function formatDayHeading(isoString, timeZone) {
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      timeZone,
+      weekday: "short",
+      day: "numeric",
+      month: "short",
+      year: "numeric",
+    }).format(new Date(isoString));
+  } catch {
+    return isoString.slice(0, 10);
+  }
+}
+
+function formatTimeRangeInZone(startIso, endIso, timeZone) {
+  try {
+    const fmt = new Intl.DateTimeFormat(undefined, {
+      timeZone,
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+    return `${fmt.format(new Date(startIso))} - ${fmt.format(
+      new Date(endIso)
+    )}`;
+  } catch {
+    return `${startIso} - ${endIso}`;
+  }
 }
 
 export function EventDetailPage() {
@@ -95,6 +142,29 @@ export function EventDetailPage() {
   const [candidateToRemove, setCandidateToRemove] = useState(null);
   const [removingCandidate, setRemovingCandidate] = useState(false);
 
+  // Schedule generation state (persists across tab switches)
+  const isMountedRef = useRef(true);
+  const [generatingSchedule, setGeneratingSchedule] = useState(false);
+  const [scheduleResult, setScheduleResult] = useState(null);
+  const [scheduleError, setScheduleError] = useState("");
+  const [scheduleStale, setScheduleStale] = useState(false);
+  const [mockScenario, setMockScenario] = useState(() => {
+    try {
+      return (
+        sessionStorage.getItem("trialkeeper_mock_schedule_scenario") || "success"
+      );
+    } catch {
+      return "success";
+    }
+  });
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
   const syncOverviewForm = useCallback((ev) => {
     setEditName(ev.name || "");
     setEditTimeZone(ev.timeZone || "Asia/Kolkata");
@@ -118,6 +188,7 @@ export function EventDetailPage() {
       syncOverviewForm(evRes.event);
       setWorkingHours(whRes.workingHours);
       setRounds(roundRes.rounds);
+      setRoundOrder(String(getNextRoundOrder(roundRes.rounds)));
       setCandidates(candRes.candidates);
     } catch (err) {
       setLoadError(err.message || "Could not load event details.");
@@ -156,6 +227,52 @@ export function EventDetailPage() {
   const sortedRounds = useMemo(() => {
     return [...rounds].sort((a, b) => a.order - b.order);
   }, [rounds]);
+
+  const candidateNameById = useMemo(() => {
+    const map = new Map();
+    for (const c of candidates) {
+      map.set(String(c.candidateId), c.name);
+    }
+    return map;
+  }, [candidates]);
+
+  const scheduleBlockers = useMemo(() => {
+    if (!event) return [];
+    const reasons = [];
+    if (!event.isActive) reasons.push("the event is inactive");
+    if (workingHours.length === 0) reasons.push("working hours are missing");
+    if (rounds.length === 0) reasons.push("rounds are missing");
+    if (candidates.length === 0) reasons.push("candidates are missing");
+    return reasons;
+  }, [event, workingHours.length, rounds.length, candidates.length]);
+
+  const groupedSchedule = useMemo(() => {
+    if (!scheduleResult?.schedule?.length || !event) return [];
+    const sorted = [...scheduleResult.schedule].sort(
+      (a, b) => Date.parse(a.startTime) - Date.parse(b.startTime)
+    );
+    const groups = [];
+    const byKey = new Map();
+    for (const item of sorted) {
+      const key = getEventDayKey(item.startTime, event.timeZone);
+      let group = byKey.get(key);
+      if (!group) {
+        group = {
+          key,
+          heading: formatDayHeading(item.startTime, event.timeZone),
+          items: [],
+        };
+        byKey.set(key, group);
+        groups.push(group);
+      }
+      group.items.push(item);
+    }
+    return groups;
+  }, [scheduleResult, event]);
+
+  const markScheduleStaleIfNeeded = useCallback(() => {
+    setScheduleStale((prev) => (scheduleResult ? true : prev));
+  }, [scheduleResult]);
 
   // Overview handlers
   async function handleSaveOverview(e) {
@@ -216,6 +333,7 @@ export function EventDetailPage() {
       const data = await api.updateEvent(eventId, changes);
       setEvent(data.event);
       syncOverviewForm(data.event);
+      markScheduleStaleIfNeeded();
       setActionSuccess("Event details updated.");
     } catch (err) {
       setActionError(err.message || "Could not update event.");
@@ -231,6 +349,7 @@ export function EventDetailPage() {
     try {
       const data = await api.updateEvent(eventId, { isActive: nextActive });
       setEvent(data.event);
+      markScheduleStaleIfNeeded();
       setActionSuccess(
         nextActive ? "Event activated." : "Event deactivated."
       );
@@ -268,6 +387,7 @@ export function EventDetailPage() {
         endTime: whEnd.slice(0, 5),
       });
       setWorkingHours((prev) => [...prev, data.workingHour]);
+      markScheduleStaleIfNeeded();
       setActionSuccess("Working hour added.");
     } catch (err) {
       setActionError(err.message || "Could not add working hour.");
@@ -284,6 +404,7 @@ export function EventDetailPage() {
     try {
       await api.deleteWorkingHour(eventId, whToDelete.id);
       setWorkingHours((prev) => prev.filter((w) => w.id !== whToDelete.id));
+      markScheduleStaleIfNeeded();
       setWhToDelete(null);
       setActionSuccess("Working hour deleted.");
     } catch (err) {
@@ -295,10 +416,10 @@ export function EventDetailPage() {
   }
 
   // Rounds handlers
-  function resetRoundForm() {
+  function resetRoundForm(roundsList = rounds) {
     setEditingRoundId(null);
     setRoundIdInput("");
-    setRoundOrder(String(rounds.length + 1));
+    setRoundOrder(String(getNextRoundOrder(roundsList)));
     setRoundDuration("45");
     setRoundSkills([]);
     setRoundSkillInput("");
@@ -377,10 +498,12 @@ export function EventDetailPage() {
       setSavingRound(true);
       try {
         const data = await api.updateRound(eventId, editingRoundId, changes);
-        setRounds((prev) =>
-          prev.map((r) => (r.roundId === editingRoundId ? data.round : r))
+        const nextRounds = rounds.map((r) =>
+          r.roundId === editingRoundId ? data.round : r
         );
-        resetRoundForm();
+        setRounds(nextRounds);
+        markScheduleStaleIfNeeded();
+        resetRoundForm(nextRounds);
         setActionSuccess("Round updated.");
       } catch (err) {
         setActionError(err.message || "Could not update round.");
@@ -403,13 +526,10 @@ export function EventDetailPage() {
         durationMinutes: durationNum,
         requiredSkills: roundSkills,
       });
-      setRounds((prev) => [...prev, data.round]);
-      setEditingRoundId(null);
-      setRoundIdInput("");
-      setRoundOrder(String(rounds.length + 2));
-      setRoundDuration("45");
-      setRoundSkills([]);
-      setRoundSkillInput("");
+      const nextRounds = [...rounds, data.round];
+      setRounds(nextRounds);
+      markScheduleStaleIfNeeded();
+      resetRoundForm(nextRounds);
       setActionSuccess("Round added.");
     } catch (err) {
       setActionError(err.message || "Could not add round.");
@@ -425,11 +545,15 @@ export function EventDetailPage() {
     setActionSuccess("");
     try {
       await api.deleteRound(eventId, roundToDelete.roundId);
-      setRounds((prev) =>
-        prev.filter((r) => r.roundId !== roundToDelete.roundId)
+      const nextRounds = rounds.filter(
+        (r) => r.roundId !== roundToDelete.roundId
       );
+      setRounds(nextRounds);
+      markScheduleStaleIfNeeded();
       if (editingRoundId === roundToDelete.roundId) {
-        resetRoundForm();
+        resetRoundForm(nextRounds);
+      } else if (!editingRoundId) {
+        setRoundOrder(String(getNextRoundOrder(nextRounds)));
       }
       setRoundToDelete(null);
       setActionSuccess("Round deleted.");
@@ -458,6 +582,7 @@ export function EventDetailPage() {
       await api.enrollCandidate(eventId, candId);
       const listRes = await api.getEventCandidates(eventId);
       setCandidates(listRes.candidates);
+      markScheduleStaleIfNeeded();
       setCandidateIdInput("");
       setActionSuccess("Candidate enrolled.");
     } catch (err) {
@@ -477,6 +602,7 @@ export function EventDetailPage() {
       setCandidates((prev) =>
         prev.filter((c) => c.candidateId !== candidateToRemove.candidateId)
       );
+      markScheduleStaleIfNeeded();
       setCandidateToRemove(null);
       setActionSuccess("Candidate removed from event.");
     } catch (err) {
@@ -484,6 +610,52 @@ export function EventDetailPage() {
       setCandidateToRemove(null);
     } finally {
       setRemovingCandidate(false);
+    }
+  }
+
+  function handleMockScenarioChange(nextScenario) {
+    setMockScenario(nextScenario);
+    try {
+      sessionStorage.setItem(
+        "trialkeeper_mock_schedule_scenario",
+        nextScenario
+      );
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  async function handleGenerateSchedule() {
+    if (generatingSchedule || scheduleBlockers.length > 0) return;
+
+    // Clear old result, stale flag, and error before starting a new request.
+    setScheduleResult(null);
+    setScheduleError("");
+    setScheduleStale(false);
+    setGeneratingSchedule(true);
+
+    try {
+      const result = await api.generateSchedule(eventId);
+      if (!isMountedRef.current) return;
+      setScheduleResult(result);
+    } catch (err) {
+      if (!isMountedRef.current) return;
+
+      let msg = err.message || "Could not generate schedule.";
+      if (err.status === 409 && err.path) {
+        const candMatch = /candidates?[^\d]*(\d+)/i.exec(err.path);
+        if (candMatch) {
+          const candName = candidateNameById.get(String(candMatch[1]));
+          if (candName) {
+            msg = `${msg} (${candName})`;
+          }
+        }
+      }
+      setScheduleError(msg);
+    } finally {
+      if (isMountedRef.current) {
+        setGeneratingSchedule(false);
+      }
     }
   }
 
@@ -562,6 +734,7 @@ export function EventDetailPage() {
           },
           { key: "rounds", label: `Rounds (${rounds.length})` },
           { key: "candidates", label: `Candidates (${candidates.length})` },
+          { key: "schedule", label: "Schedule" },
         ].map((tab) => (
           <button
             key={tab.key}
@@ -1106,7 +1279,7 @@ export function EventDetailPage() {
                   <button
                     type="button"
                     className="btn btn-secondary"
-                    onClick={resetRoundForm}
+                    onClick={() => resetRoundForm()}
                     disabled={savingRound}
                   >
                     Cancel
@@ -1181,6 +1354,219 @@ export function EventDetailPage() {
               </button>
             </form>
           </div>
+        </div>
+      )}
+
+      {activeTab === "schedule" && (
+        <div>
+          <div className="card">
+            <div className="schedule-summary-bar">
+              <div>
+                <h2 className="card-title" style={{ marginBottom: "var(--space-1)" }}>
+                  Generate schedule
+                </h2>
+                <p className="event-meta">
+                  Timezone: {event.timeZone} &middot; Generating can take up to
+                  30 seconds.
+                </p>
+              </div>
+
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={generatingSchedule || scheduleBlockers.length > 0}
+                onClick={handleGenerateSchedule}
+              >
+                {generatingSchedule
+                  ? "Generating schedule..."
+                  : "Generate schedule"}
+              </button>
+            </div>
+
+            {scheduleBlockers.length > 0 && (
+              <div className="warning-inline" style={{ marginBottom: "var(--space-4)" }}>
+                Cannot generate schedule because{" "}
+                {scheduleBlockers.join(", ")}.
+              </div>
+            )}
+
+            {USE_MOCKS && (
+              <div
+                className="form-field"
+                style={{ maxWidth: "18rem", marginBottom: "var(--space-4)" }}
+              >
+                <label className="form-label" htmlFor="mock-schedule-scenario">
+                  Demo scenario
+                </label>
+                <select
+                  id="mock-schedule-scenario"
+                  className="form-select"
+                  value={mockScenario}
+                  onChange={(e) => handleMockScenarioChange(e.target.value)}
+                  disabled={generatingSchedule}
+                >
+                  <option value="success">Success</option>
+                  <option value="partial">Partial</option>
+                  <option value="unschedulable">Unschedulable</option>
+                  <option value="missing_data">Missing data (409)</option>
+                  <option value="timeout">Timeout (504)</option>
+                </select>
+              </div>
+            )}
+
+            {generatingSchedule && (
+              <LoadingState message="Generating schedule... This may take up to 30 seconds." />
+            )}
+
+            {scheduleError && (
+              <div>
+                <AlertBanner
+                  type="error"
+                  message={scheduleError}
+                  autoHideMs={0}
+                  onClose={() => setScheduleError("")}
+                />
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={generatingSchedule || scheduleBlockers.length > 0}
+                  onClick={handleGenerateSchedule}
+                >
+                  Try again
+                </button>
+              </div>
+            )}
+
+            {!generatingSchedule && !scheduleError && !scheduleResult && (
+              <EmptyState message="No draft schedule generated yet. Click Generate schedule to run the solver." />
+            )}
+          </div>
+
+          {scheduleResult && (
+            <div className="card">
+              <div className="schedule-summary-bar">
+                <div className="schedule-counts">
+                  <span className="demo-badge">
+                    Draft - not saved. It will be lost if you refresh.
+                  </span>
+                  <span className="status-badge status-badge-active">
+                    Scheduled: {scheduleResult.schedule?.length || 0}
+                  </span>
+                  <span
+                    className={`status-badge ${
+                      (scheduleResult.unscheduled?.length || 0) > 0
+                        ? "status-badge-missing"
+                        : "status-badge-inactive"
+                    }`}
+                  >
+                    Unscheduled: {scheduleResult.unscheduled?.length || 0}
+                  </span>
+                </div>
+
+                {(scheduleResult.status === "partial" ||
+                  scheduleResult.status === "unschedulable") && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={generatingSchedule || scheduleBlockers.length > 0}
+                    onClick={handleGenerateSchedule}
+                  >
+                    Try again
+                  </button>
+                )}
+              </div>
+
+              {scheduleStale && (
+                <div
+                  className="warning-inline"
+                  style={{ marginBottom: "var(--space-4)" }}
+                >
+                  Setup has changed. Generate again to update this schedule.
+                </div>
+              )}
+
+              <p
+                style={{
+                  marginTop: 0,
+                  color: "var(--color-text-muted)",
+                  fontSize: "var(--font-size-sm)",
+                }}
+              >
+                {scheduleResult.message}
+              </p>
+
+              <h3 className="card-title" style={{ marginTop: "var(--space-4)" }}>
+                Scheduled interviews
+              </h3>
+              {groupedSchedule.length === 0 ? (
+                <EmptyState message="No interviews were scheduled." />
+              ) : (
+                groupedSchedule.map((group) => (
+                  <div key={group.key} className="schedule-day-group">
+                    <h4 className="schedule-day-title">{group.heading}</h4>
+                    <div className="config-list">
+                      {group.items.map((item, idx) => {
+                        const candName =
+                          candidateNameById.get(String(item.candidateId)) ||
+                          `Candidate #${item.candidateId}`;
+                        return (
+                          <div
+                            key={`${item.candidateId}-${item.roundId}-${idx}`}
+                            className="config-row"
+                          >
+                            <div>
+                              <strong>
+                                {formatTimeRangeInZone(
+                                  item.startTime,
+                                  item.endTime,
+                                  event.timeZone
+                                )}
+                              </strong>
+                              <p className="event-meta">
+                                {candName} &middot; {item.roundId}
+                              </p>
+                            </div>
+                            <span className="status-badge status-badge-inactive">
+                              Interviewer #{item.interviewerId}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))
+              )}
+
+              {(scheduleResult.unscheduled?.length || 0) > 0 && (
+                <div style={{ marginTop: "var(--space-6)" }}>
+                  <h3 className="card-title">Unscheduled interviews</h3>
+                  <div className="config-list">
+                    {scheduleResult.unscheduled.map((item, idx) => {
+                      const candName =
+                        candidateNameById.get(String(item.candidateId)) ||
+                        `Candidate #${item.candidateId}`;
+                      return (
+                        <div
+                          key={`${item.candidateId}-${item.roundId}-${idx}`}
+                          className="config-row"
+                        >
+                          <div>
+                            <strong>
+                              {candName} &middot; {item.roundId}
+                            </strong>
+                            <p className="event-meta">{item.message}</p>
+                          </div>
+                          <span className="status-badge status-badge-missing">
+                            {item.reasonCode}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 

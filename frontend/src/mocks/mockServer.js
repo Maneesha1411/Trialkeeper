@@ -1101,5 +1101,207 @@ export async function handleMockRequest(path, options = {}) {
     }
   }
 
+  if (path === "/api/schedules/generate" && method === "POST") {
+    const authHeader = headers.Authorization || headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return jsonResponse(401, {
+        message: "Access denied. Please provide a valid token.",
+      });
+    }
+
+    const decoded = parseMockToken(authHeader);
+    if (!decoded) {
+      return jsonResponse(401, {
+        message: "Invalid or expired token.",
+      });
+    }
+
+    if (decoded.role !== "coordinator") {
+      return jsonResponse(403, {
+        message: "You do not have permission to access this resource.",
+      });
+    }
+
+    const eventId = body?.eventId ? String(body.eventId) : "";
+    if (!/^[1-9]\d{0,18}$/.test(eventId)) {
+      return jsonResponse(400, {
+        status: "error",
+        message: "Request body must contain only a valid eventId.",
+        schedule: [],
+        unscheduled: [],
+        errors: [
+          {
+            code: "INVALID_REQUEST",
+            message: "Request body must contain only a valid eventId.",
+            path: "eventId",
+          },
+        ],
+      });
+    }
+
+    const events = loadCollection(EVENTS_STORAGE_KEY, createInitialEvents);
+    const event = events.find(
+      (e) => e.id === eventId && e.coordinatorId === decoded.userId && e.isActive
+    );
+    if (!event) {
+      return jsonResponse(404, {
+        status: "error",
+        message: "Event not found.",
+        schedule: [],
+        unscheduled: [],
+        errors: [
+          {
+            code: "EVENT_NOT_FOUND",
+            message: "Event not found.",
+            path: "eventId",
+          },
+        ],
+      });
+    }
+
+    const scenario =
+      sessionStorage.getItem("trialkeeper_mock_schedule_scenario") || "success";
+
+    if (scenario === "timeout") {
+      await delay(600);
+      return jsonResponse(504, {
+        status: "error",
+        message: "The scheduling solver timed out.",
+        schedule: [],
+        unscheduled: [],
+        errors: [
+          {
+            code: "SOLVER_TIMEOUT",
+            message: "The scheduling solver timed out.",
+          },
+        ],
+      });
+    }
+
+    const workingHours = loadCollection(
+      WORKING_HOURS_STORAGE_KEY,
+      createInitialWorkingHours
+    ).filter((w) => w.eventId === eventId);
+    const rounds = loadCollection(ROUNDS_STORAGE_KEY, createInitialRounds)
+      .filter((r) => r.eventId === eventId)
+      .sort((a, b) => a.order - b.order);
+    const enrollments = loadCollection(
+      ENROLLMENTS_STORAGE_KEY,
+      createInitialEnrollments
+    ).filter((en) => en.eventId === eventId);
+
+    if (
+      scenario === "missing_data" ||
+      workingHours.length === 0 ||
+      rounds.length === 0 ||
+      enrollments.length === 0
+    ) {
+      const firstCandId = enrollments[0]?.candidateId ?? 1;
+      const msg =
+        enrollments.length === 0
+          ? "At least one candidate must be enrolled to generate a schedule."
+          : `Enrolled candidate ${firstCandId} has no available time.`;
+      return jsonResponse(409, {
+        status: "error",
+        message: msg,
+        schedule: [],
+        unscheduled: [],
+        errors: [
+          {
+            code: "MISSING_SCHEDULING_DATA",
+            message: msg,
+            path:
+              enrollments.length === 0
+                ? "candidates"
+                : `candidates.${firstCandId}`,
+          },
+        ],
+      });
+    }
+
+    const baseDate = event.startDate;
+    const makeTimestamp = (dayOffset, hour, minute) => {
+      const d = new Date(`${baseDate}T00:00:00.000Z`);
+      d.setUTCDate(d.getUTCDate() + dayOffset);
+      d.setUTCHours(hour, minute, 0, 0);
+      return d.toISOString();
+    };
+
+    const allPairs = [];
+    enrollments.forEach((en, candIdx) => {
+      rounds.forEach((round, roundIdx) => {
+        const startHour = 4 + roundIdx * 2;
+        const startMin = candIdx * 15;
+        const startIso = makeTimestamp(
+          roundIdx > 1 && event.endDate > event.startDate ? 1 : 0,
+          startHour,
+          startMin
+        );
+        const endIso = new Date(
+          Date.parse(startIso) + round.durationMinutes * 60000
+        ).toISOString();
+        allPairs.push({
+          candidateId: String(en.candidateId),
+          roundId: round.roundId,
+          interviewerId: "2",
+          startTime: startIso,
+          endTime: endIso,
+        });
+      });
+    });
+
+    if (scenario === "unschedulable") {
+      return jsonResponse(200, {
+        status: "unschedulable",
+        message: "No interviews could be scheduled with the current availability.",
+        schedule: [],
+        unscheduled: allPairs.map((item) => ({
+          candidateId: item.candidateId,
+          roundId: item.roundId,
+          reasonCode: "NO_INTERVIEWER_CAPACITY",
+          message:
+            "No interviewer with the required skills is available during working hours.",
+        })),
+        errors: [],
+      });
+    }
+
+    if (scenario === "partial") {
+      const scheduled = allPairs.slice(0, Math.max(1, allPairs.length - 1));
+      const leftover =
+        allPairs.length > 1
+          ? allPairs.slice(allPairs.length - 1)
+          : [
+              {
+                candidateId: String(enrollments[0].candidateId),
+                roundId: rounds[0].roundId,
+              },
+            ];
+
+      return jsonResponse(200, {
+        status: "partial",
+        message:
+          "Generated a partial schedule; some interviews could not be scheduled.",
+        schedule: allPairs.length > 1 ? scheduled : [],
+        unscheduled: leftover.map((item) => ({
+          candidateId: item.candidateId,
+          roundId: item.roundId,
+          reasonCode: "NO_MATCHING_SLOT",
+          message:
+            "No overlapping candidate and interviewer availability was found.",
+        })),
+        errors: [],
+      });
+    }
+
+    return jsonResponse(200, {
+      status: "success",
+      message: "Schedule generated successfully.",
+      schedule: allPairs,
+      unscheduled: [],
+      errors: [],
+    });
+  }
+
   return jsonResponse(404, { message: "Endpoint not found." });
 }

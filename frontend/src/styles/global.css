@@ -784,6 +784,34 @@ select {
   font-size: var(--font-size-xs);
 }
 
+.schedule-summary-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+}
+
+.schedule-counts {
+  display: flex;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.schedule-day-group {
+  margin-top: var(--space-4);
+}
+
+.schedule-day-title {
+  margin: 0 0 var(--space-2);
+  font-size: var(--font-size-sm);
+  font-weight: 700;
+  color: var(--color-text);
+  padding-bottom: var(--space-1);
+  border-bottom: 1px solid var(--color-border);
+}
+
 @media (max-width: 900px) {
   .events-grid {
     grid-template-columns: 1fr;

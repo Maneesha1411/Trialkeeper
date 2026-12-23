@@ -13,10 +13,15 @@ export function configureApiAuth({ getToken, onUnauthorized }) {
 }
 
 export class ApiError extends Error {
-  constructor(message, { status = null, isNetworkError = false } = {}) {
+  constructor(
+    message,
+    { status = null, code = null, path = null, isNetworkError = false } = {}
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.code = code;
+    this.path = path;
     this.isNetworkError = isNetworkError;
   }
 }
@@ -163,6 +168,12 @@ async function request(path, { method = "GET", body, auth = true } = {}) {
 
   if (!response.ok) {
     const message = extractErrorMessage(data, response.status);
+    const firstError =
+      Array.isArray(data?.errors) && data.errors.length > 0
+        ? data.errors[0]
+        : null;
+    const code = firstError?.code ?? data?.error?.code ?? null;
+    const errorPath = firstError?.path ?? data?.error?.path ?? null;
 
     // Log out and redirect on 401 only for authenticated requests,
     // never for wrong-password attempts on /api/auth/login.
@@ -170,7 +181,11 @@ async function request(path, { method = "GET", body, auth = true } = {}) {
       onUnauthorizedFn();
     }
 
-    throw new ApiError(message, { status: response.status });
+    throw new ApiError(message, {
+      status: response.status,
+      code,
+      path: errorPath,
+    });
   }
 
   return data;
@@ -372,6 +387,13 @@ export const api = {
   async removeCandidate(eventId, candidateId) {
     return request(`/api/events/${eventId}/candidates/${candidateId}`, {
       method: "DELETE",
+    });
+  },
+
+  async generateSchedule(eventId) {
+    return request("/api/schedules/generate", {
+      method: "POST",
+      body: { eventId },
     });
   },
 };
