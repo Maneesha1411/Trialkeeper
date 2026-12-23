@@ -341,4 +341,32 @@ const confirmBooking = async (req, res) => {
   }
 };
 
-module.exports = { createHold, confirmBooking };
+const listMyBookings = async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT b.id, b.availability_id, a.start_time, a.end_time
+       FROM interview_bookings b
+       JOIN interviewer_availability a ON a.id = b.availability_id
+       WHERE b.candidate_id = $1
+       ORDER BY a.start_time ASC, b.id ASC`,
+      [req.user.userId]
+    );
+
+    return res.status(200).json({
+      bookings: result.rows.map((row) => ({
+        id: String(row.id),
+        availabilityId: String(row.availability_id),
+        startTime: row.start_time,
+        endTime: row.end_time,
+      })),
+    });
+  } catch (error) {
+    console.error("Booking lookup error:", error.code || "database error");
+
+    return res.status(500).json({
+      message: "Could not retrieve bookings due to a server error.",
+    });
+  }
+};
+
+module.exports = { createHold, confirmBooking, listMyBookings };

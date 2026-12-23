@@ -572,3 +572,51 @@ test("expired holds do not block deletion; another interviewer cannot delete the
   assert.equal(otherOwner.status, 404);
   assert.equal(state.slots.has("3"), true);
 });
+
+test("GET /api/bookings/me returns only the authenticated candidate's bookings", async () => {
+  const originalQuery = pool.query;
+  const recorded = [];
+  pool.query = async (sql, values = []) => {
+    recorded.push({ sql: sql.replace(/\s+/g, " ").trim(), values });
+    return {
+      rows: [
+        {
+          id: "90",
+          availability_id: "1",
+          start_time: "2027-02-01T10:00:00.000Z",
+          end_time: "2027-02-01T11:00:00.000Z",
+        },
+      ],
+    };
+  };
+
+  try {
+    const unauth = await request("GET", "/api/bookings/me");
+    assert.equal(unauth.status, 401);
+
+    const interviewer = await request("GET", "/api/bookings/me", {
+      token: tokenFor("interviewer-1", "interviewer"),
+    });
+    assert.equal(interviewer.status, 403);
+
+    const response = await request("GET", "/api/bookings/me", {
+      token: tokenFor("candidate-1", "candidate"),
+    });
+    const result = await response.json();
+
+    assert.equal(response.status, 200);
+    assert.deepEqual(result.bookings, [
+      {
+        id: "90",
+        availabilityId: "1",
+        startTime: "2027-02-01T10:00:00.000Z",
+        endTime: "2027-02-01T11:00:00.000Z",
+      },
+    ]);
+    assert.equal(recorded.length, 1);
+    assert.match(recorded[0].sql, /WHERE b\.candidate_id = \$1/);
+    assert.deepEqual(recorded[0].values, ["candidate-1"]);
+  } finally {
+    pool.query = originalQuery;
+  }
+});
