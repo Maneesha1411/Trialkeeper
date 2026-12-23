@@ -151,3 +151,7 @@ vite.config.ts.timestamp-*
 docs/trialkeeper_neon_schema.sql
 
 docs/SCHEMA_README.md
+
+# Python bytecode
+__pycache__/
+*.py[cod]
