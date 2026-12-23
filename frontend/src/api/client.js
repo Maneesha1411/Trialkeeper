@@ -1,0 +1,189 @@
+const API_BASE_URL = (
+  import.meta.env.VITE_API_URL || "http://localhost:5000"
+).replace(/\/+$/, "");
+
+export const USE_MOCKS = import.meta.env.VITE_USE_MOCKS === "true";
+
+let getTokenFn = () => null;
+let onUnauthorizedFn = () => {};
+
+export function configureApiAuth({ getToken, onUnauthorized }) {
+  getTokenFn = getToken;
+  onUnauthorizedFn = onUnauthorized;
+}
+
+export class ApiError extends Error {
+  constructor(message, { status = null, isNetworkError = false } = {}) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.isNetworkError = isNetworkError;
+  }
+}
+
+/**
+ * Normalizes all backend error response shapes into one user-facing message:
+ * - { message }
+ * - { error: { code, message } }
+ * - { status: "error", message, errors: [{ code, message, path }] }
+ * - { error: "..." }
+ */
+export function extractErrorMessage(data, fallbackStatus) {
+  if (!data || typeof data !== "object") {
+    return fallbackStatus
+      ? `Request failed with status ${fallbackStatus}.`
+      : "An unexpected error occurred.";
+  }
+
+  if (typeof data.message === "string" && data.message.trim()) {
+    return data.message;
+  }
+
+  if (
+    data.error &&
+    typeof data.error === "object" &&
+    typeof data.error.message === "string" &&
+    data.error.message.trim()
+  ) {
+    return data.error.message;
+  }
+
+  if (typeof data.error === "string" && data.error.trim()) {
+    return data.error;
+  }
+
+  if (Array.isArray(data.errors) && data.errors.length > 0) {
+    const first = data.errors[0];
+    if (first && typeof first.message === "string" && first.message.trim()) {
+      return first.message;
+    }
+  }
+
+  return fallbackStatus
+    ? `Request failed with status ${fallbackStatus}.`
+    : "An unexpected error occurred.";
+}
+
+/**
+ * Converts backend user objects (which may use snake_case `skill_tags`)
+ * into one consistent frontend shape using `skillTags`.
+ */
+export function normalizeUser(user) {
+  if (!user) return null;
+  const rawTags = Array.isArray(user.skillTags)
+    ? user.skillTags
+    : Array.isArray(user.skill_tags)
+      ? user.skill_tags
+      : [];
+
+  return {
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    role: user.role,
+    skillTags: rawTags,
+  };
+}
+
+async function request(path, { method = "GET", body, auth = true } = {}) {
+  const headers = {};
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+
+  const token = auth ? getTokenFn() : null;
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  const fetchOptions = {
+    method,
+    headers,
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  };
+
+  let response;
+  try {
+    if (USE_MOCKS) {
+      const { handleMockRequest } = await import("../mocks/mockServer.js");
+      response = await handleMockRequest(path, fetchOptions);
+    } else {
+      response = await fetch(`${API_BASE_URL}${path}`, fetchOptions);
+    }
+  } catch {
+    throw new ApiError(
+      "Unable to reach the server. Please check your connection and try again.",
+      { isNetworkError: true }
+    );
+  }
+
+  let data = null;
+  try {
+    data = await response.json();
+  } catch {
+    data = null;
+  }
+
+  if (!response.ok) {
+    const message = extractErrorMessage(data, response.status);
+
+    // Log out and redirect on 401 only for authenticated requests,
+    // never for wrong-password attempts on /api/auth/login.
+    if (response.status === 401 && auth && token) {
+      onUnauthorizedFn();
+    }
+
+    throw new ApiError(message, { status: response.status });
+  }
+
+  return data;
+}
+
+export const api = {
+  async login({ email, password }) {
+    const data = await request("/api/auth/login", {
+      method: "POST",
+      body: { email, password },
+      auth: false,
+    });
+    return {
+      message: data.message,
+      token: data.token,
+      user: normalizeUser(data.user),
+    };
+  },
+
+  async register({ name, email, password, role }) {
+    const data = await request("/api/auth/register", {
+      method: "POST",
+      body: { name, email, password, role },
+      auth: false,
+    });
+    return {
+      message: data.message,
+      user: normalizeUser(data.user),
+    };
+  },
+
+  async getProfile() {
+    const data = await request("/api/profile/me", { method: "GET" });
+    return {
+      user: normalizeUser(data.user),
+    };
+  },
+
+  async updateProfile({ name, skillTags }) {
+    const payload = {};
+    if (name !== undefined) payload.name = name;
+    if (skillTags !== undefined) payload.skillTags = skillTags;
+
+    const data = await request("/api/profile/me", {
+      method: "PATCH",
+      body: payload,
+    });
+    return {
+      message: data.message,
+      user: normalizeUser(data.user),
+    };
+  },
+};
