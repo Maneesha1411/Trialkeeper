@@ -36,6 +36,28 @@ function formatSlotRange(startIso, endIso) {
   return `${datePart}, ${startTime} - ${endTime}`;
 }
 
+function isSameDayOrMidnightEnd(startDate, endDate) {
+  const sameDay =
+    startDate.getFullYear() === endDate.getFullYear() &&
+    startDate.getMonth() === endDate.getMonth() &&
+    startDate.getDate() === endDate.getDate();
+
+  if (sameDay) {
+    return true;
+  }
+
+  const nextDayMidnight = new Date(
+    startDate.getFullYear(),
+    startDate.getMonth(),
+    startDate.getDate() + 1,
+    0,
+    0,
+    0,
+    0
+  );
+  return endDate.getTime() === nextDayMidnight.getTime();
+}
+
 function formatDayHeader(arg) {
   const date = arg.date;
   const weekday = date.toLocaleDateString(undefined, { weekday: "short" });
@@ -123,6 +145,18 @@ export default function AvailabilityPage() {
   }, [loadAvailability]);
 
   useEffect(() => {
+    if (!actionError) return;
+    const timer = setTimeout(() => setActionError(""), 6000);
+    return () => clearTimeout(timer);
+  }, [actionError]);
+
+  useEffect(() => {
+    if (!actionSuccess) return;
+    const timer = setTimeout(() => setActionSuccess(""), 6000);
+    return () => clearTimeout(timer);
+  }, [actionSuccess]);
+
+  useEffect(() => {
     const mediaQuery = window.matchMedia("(max-width: 719px)");
     const handleChange = (event) => {
       const mobile = event.matches;
@@ -161,18 +195,29 @@ export default function AvailabilityPage() {
       return;
     }
 
+    if (!isSameDayOrMidnightEnd(selectInfo.start, selectInfo.end)) {
+      setActionError("Start and end must be on the same day");
+      selectInfo.view.calendar.unselect();
+      return;
+    }
+
     setStartInput(toLocalDateTimeInput(selectInfo.start));
     setEndInput(toLocalDateTimeInput(selectInfo.end));
     setFromDrag(true);
     formRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
 
-  function handleCancelSelection() {
+  function resetFormAndSelection() {
     setStartInput("");
     setEndInput("");
     setFromDrag(false);
-    setActionError("");
     calendarRef.current?.getApi().unselect();
+  }
+
+  function handleCancelSelection() {
+    resetFormAndSelection();
+    setActionError("");
+    setActionSuccess("");
   }
 
   async function handleCreateSubmit(event) {
@@ -203,6 +248,11 @@ export default function AvailabilityPage() {
       return;
     }
 
+    if (!isSameDayOrMidnightEnd(startDate, endDate)) {
+      setActionError("Start and end must be on the same day");
+      return;
+    }
+
     setSaving(true);
     try {
       const data = await api.createAvailability({
@@ -214,14 +264,14 @@ export default function AvailabilityPage() {
           (a, b) => Date.parse(a.startTime) - Date.parse(b.startTime)
         )
       );
-      setStartInput("");
-      setEndInput("");
-      setFromDrag(false);
-      calendarRef.current?.getApi().unselect();
+      resetFormAndSelection();
       setActionSuccess(data.message || "Availability created successfully.");
     } catch (err) {
       setActionError(err.message || "Could not create availability.");
-      if (err.status === 404 || err.status === 409) {
+      if (err.status === 409) {
+        resetFormAndSelection();
+        await loadAvailability({ silent: true });
+      } else if (err.status === 404) {
         await loadAvailability({ silent: true });
       }
     } finally {
@@ -288,13 +338,29 @@ export default function AvailabilityPage() {
 
       {actionError && (
         <div className="alert alert-error" role="alert">
-          {actionError}
+          <span>{actionError}</span>
+          <button
+            type="button"
+            className="alert-close"
+            aria-label="Close error message"
+            onClick={() => setActionError("")}
+          >
+            &times;
+          </button>
         </div>
       )}
 
       {actionSuccess && (
         <div className="alert alert-success" role="status">
-          {actionSuccess}
+          <span>{actionSuccess}</span>
+          <button
+            type="button"
+            className="alert-close"
+            aria-label="Close success message"
+            onClick={() => setActionSuccess("")}
+          >
+            &times;
+          </button>
         </div>
       )}
 
@@ -323,7 +389,10 @@ export default function AvailabilityPage() {
             selectable
             selectMirror
             unselectAuto={false}
-            selectAllow={(selectInfo) => selectInfo.start.getTime() > Date.now()}
+            selectAllow={(selectInfo) =>
+              selectInfo.start.getTime() > Date.now() &&
+              isSameDayOrMidnightEnd(selectInfo.start, selectInfo.end)
+            }
             select={handleCalendarSelect}
             editable={false}
             eventStartEditable={false}

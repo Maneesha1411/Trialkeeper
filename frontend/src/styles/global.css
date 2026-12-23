@@ -333,11 +333,30 @@ select {
 
 /* Alerts & Status States */
 .alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
   padding: var(--space-3) var(--space-4);
   border-radius: var(--radius-md);
   border: 1px solid transparent;
   font-size: var(--font-size-sm);
   margin-bottom: var(--space-4);
+}
+
+.alert-close {
+  background: transparent;
+  border: none;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 var(--space-1);
+  font-size: var(--font-size-lg);
+  line-height: 1;
+  opacity: 0.75;
+}
+
+.alert-close:hover {
+  opacity: 1;
 }
 
 .alert-error {
@@ -591,6 +610,25 @@ select {
 
 .fc-event-future-slot {
   cursor: pointer;
+}
+
+.fc .fc-highlight {
+  background: var(--color-accent-soft);
+  border: 2px dashed var(--color-accent);
+  color: var(--color-accent-hover);
+}
+
+.fc .fc-event-mirror,
+.fc .fc-event-mirror .fc-event-main,
+.fc .fc-event-mirror .fc-event-time,
+.fc .fc-event-mirror .fc-event-title {
+  background: var(--color-accent-soft) !important;
+  border-color: var(--color-accent) !important;
+  color: var(--color-accent-hover) !important;
+}
+
+.fc .fc-event-mirror {
+  border: 2px dashed var(--color-accent) !important;
 }
 
 @media (max-width: 900px) {
