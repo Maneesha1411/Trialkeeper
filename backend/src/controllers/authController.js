@@ -5,6 +5,12 @@ const pool = require("../config/db");
 
 const register = async (req, res) => {
   try {
+    if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+      return res.status(400).json({
+        message: "Name, email, password, and role are required.",
+      });
+    }
+
     const { name, email, password, role } = req.body;
 
     if (
@@ -73,6 +79,12 @@ const register = async (req, res) => {
 
 const login = async (req, res) => {
   try {
+    if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+      return res.status(400).json({
+        message: "Email and password are required.",
+      });
+    }
+
     const { email, password } = req.body;
 
     if (

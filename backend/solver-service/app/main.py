@@ -14,6 +14,11 @@ from app.services.scheduling_solver import generate_schedule
 app = FastAPI(title="TrialKeeper Scheduling Solver")
 
 
+@app.get("/health")
+def health_check() -> dict[str, str]:
+    return {"status": "ok", "service": "trialkeeper-solver"}
+
+
 @app.exception_handler(RequestValidationError)
 async def handle_request_validation_error(
     request: Request,

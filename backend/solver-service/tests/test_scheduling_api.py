@@ -66,6 +66,15 @@ class SchedulingApiTests(unittest.TestCase):
     def setUp(self) -> None:
         self.client = TestClient(app)
 
+    def test_health_endpoint_returns_ok(self) -> None:
+        response = self.client.get("/health")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {"status": "ok", "service": "trialkeeper-solver"},
+        )
+
     def test_valid_request_returns_existing_response_model(self) -> None:
         response = self.client.post(
             "/api/schedules/generate",

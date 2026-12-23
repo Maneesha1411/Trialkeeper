@@ -152,6 +152,9 @@ test("coordinator creates an event using their JWT identity", async () => {
   assert.equal(recordedQueries[0].values[0], 4);
   assert.deepEqual(recordedQueries[0].values.slice(5), [0, 0]);
   assert.match(recordedQueries[0].sql, /coordinator_id, name, time_zone/);
+  assert.match(recordedQueries[0].sql, /RETURNING .*start_date::text AS start_date, end_date::text AS end_date/);
+  assert.equal(result.event.startDate, "2027-02-01");
+  assert.equal(result.event.endDate, "2027-02-03");
 });
 
 test("create rejects coordinator spoofing and invalid required values", async () => {
@@ -211,6 +214,10 @@ test("event list visibility is scoped to each authenticated role", async () => {
     const result = await response.json();
     assert.equal(response.status, 200);
     assert.equal(result.events.length, 1);
+    assert.match(recordedQueries[0].sql, /start_date::text AS start_date/);
+    assert.match(recordedQueries[0].sql, /end_date::text AS end_date/);
+    assert.equal(result.events[0].startDate, "2027-02-01");
+    assert.equal(result.events[0].endDate, "2027-02-03");
     assert.match(recordedQueries[0].sql, new RegExp(item.requiredSql.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
     assert.equal(recordedQueries[0].values[0], item.userId);
     if (item.role !== "coordinator") {
@@ -247,6 +254,7 @@ test("coordinator can patch only their own event with validated fields", async (
   assert.deepEqual(recordedQueries[0].values, ["12", 4]);
   assert.deepEqual(recordedQueries[1].values, ["Updated Hackathon", 20, false, "12", 4]);
   assert.match(recordedQueries[1].sql, /WHERE id = \$4 AND coordinator_id = \$5/);
+  assert.match(recordedQueries[1].sql, /RETURNING .*start_date::text AS start_date, end_date::text AS end_date/);
 });
 
 test("coordinator cannot patch another coordinator's event", async () => {
@@ -286,4 +294,17 @@ test("database errors return a safe message without database details", async () 
   const result = await response.json();
   assert.equal(response.status, 500);
   assert.equal(JSON.stringify(result).includes("private database detail"), false);
+});
+
+test("event detail casts date columns to text to prevent UTC day shift", async () => {
+  const response = await request("GET", "/api/events/12", {
+    token: tokenFor(4, "coordinator"),
+  });
+  const result = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.match(recordedQueries[0].sql, /start_date::text AS start_date/);
+  assert.match(recordedQueries[0].sql, /end_date::text AS end_date/);
+  assert.match(result.event.startDate, /^\d{4}-\d{2}-\d{2}$/);
+  assert.match(result.event.endDate, /^\d{4}-\d{2}-\d{2}$/);
 });

@@ -13,6 +13,17 @@ const EVENT_FIELDS = [
   "created_at",
 ];
 
+// Cast DATE columns to text so node-pg returns plain YYYY-MM-DD strings
+// instead of local-midnight Date objects that shift by one day in UTC JSON.
+const eventSelectFields = (alias = "") => {
+  const prefix = alias ? `${alias}.` : "";
+  return EVENT_FIELDS.map((field) =>
+    field === "start_date" || field === "end_date"
+      ? `${prefix}${field}::text AS ${field}`
+      : `${prefix}${field}`
+  ).join(", ");
+};
+
 const CREATE_FIELDS = new Set([
   "name",
   "timeZone",
@@ -141,20 +152,20 @@ const getEvents = async (req, res) => {
   let query;
   let values;
   if (req.user.role === "coordinator") {
-    query = `SELECT ${EVENT_FIELDS.join(", ")}
+    query = `SELECT ${eventSelectFields()}
              FROM events
              WHERE coordinator_id = $1
              ORDER BY start_date, id`;
     values = [userId];
   } else if (req.user.role === "candidate") {
-    query = `SELECT ${EVENT_FIELDS.map((field) => `e.${field}`).join(", ")}
+    query = `SELECT ${eventSelectFields("e")}
              FROM events e
              JOIN event_candidates ec ON ec.event_id = e.id
              WHERE ec.candidate_id = $1 AND e.is_active = TRUE
              ORDER BY e.start_date, e.id`;
     values = [userId];
   } else if (req.user.role === "interviewer") {
-    query = `SELECT ${EVENT_FIELDS.map((field) => `e.${field}`).join(", ")}
+    query = `SELECT ${eventSelectFields("e")}
              FROM events e
              WHERE e.is_active = TRUE
                AND EXISTS (
@@ -197,12 +208,12 @@ const getEventById = async (req, res) => {
   let query;
   let values;
   if (req.user.role === "coordinator") {
-    query = `SELECT ${EVENT_FIELDS.join(", ")}
+    query = `SELECT ${eventSelectFields()}
              FROM events
              WHERE id = $1 AND coordinator_id = $2`;
     values = [req.params.id, userId];
   } else if (req.user.role === "candidate") {
-    query = `SELECT ${EVENT_FIELDS.map((field) => `e.${field}`).join(", ")}
+    query = `SELECT ${eventSelectFields("e")}
              FROM events e
              WHERE e.id = $1
                AND e.is_active = TRUE
@@ -212,7 +223,7 @@ const getEventById = async (req, res) => {
                )`;
     values = [req.params.id, userId];
   } else if (req.user.role === "interviewer") {
-    query = `SELECT ${EVENT_FIELDS.map((field) => `e.${field}`).join(", ")}
+    query = `SELECT ${eventSelectFields("e")}
              FROM events e
              WHERE e.id = $1
                AND e.is_active = TRUE
@@ -285,7 +296,7 @@ const createEvent = async (req, res) => {
          (coordinator_id, name, time_zone, start_date, end_date,
           candidate_buffer_minutes, interviewer_buffer_minutes)
        VALUES ($1, $2, $3, $4, $5, $6, $7)
-       RETURNING ${EVENT_FIELDS.join(", ")}`,
+       RETURNING ${eventSelectFields()}`,
       [
         coordinatorId,
         values.name.trim(),
@@ -387,7 +398,7 @@ const updateEvent = async (req, res) => {
        SET ${assignments.join(", ")}
        WHERE id = $${values.length - 1}
          AND coordinator_id = $${values.length}
-       RETURNING ${EVENT_FIELDS.join(", ")}`,
+       RETURNING ${eventSelectFields()}`,
       values
     );
     if (result.rows.length === 0) {
