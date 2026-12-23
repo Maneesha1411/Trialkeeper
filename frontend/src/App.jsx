@@ -14,6 +14,7 @@ import {
 import { CandidateLayout } from "./layouts/CandidateLayout";
 import { CoordinatorLayout } from "./layouts/CoordinatorLayout";
 import { InterviewerLayout } from "./layouts/InterviewerLayout";
+import { CandidateEventsPage } from "./pages/CandidateEventsPage";
 import { CandidateHomePage } from "./pages/CandidateHomePage";
 import { CoordinatorHomePage } from "./pages/CoordinatorHomePage";
 import { EventDetailPage } from "./pages/EventDetailPage";
@@ -24,6 +25,9 @@ import { ProfilePage } from "./pages/ProfilePage";
 import { RegisterPage } from "./pages/RegisterPage";
 
 const AvailabilityPage = lazy(() => import("./pages/AvailabilityPage"));
+const CandidateEventDetailPage = lazy(
+  () => import("./pages/CandidateEventDetailPage")
+);
 
 function RootRedirect() {
   const {
@@ -68,6 +72,17 @@ export function App() {
           <Route element={<ProtectedRoute allowedRoles={["candidate"]} />}>
             <Route path="/candidate" element={<CandidateLayout />}>
               <Route index element={<CandidateHomePage />} />
+              <Route path="events" element={<CandidateEventsPage />} />
+              <Route
+                path="events/:id"
+                element={
+                  <Suspense
+                    fallback={<LoadingState message="Loading calendar..." />}
+                  >
+                    <CandidateEventDetailPage />
+                  </Suspense>
+                }
+              />
               <Route path="profile" element={<ProfilePage />} />
             </Route>
           </Route>

@@ -14,12 +14,17 @@ export function CandidateHomePage() {
       <div className="card">
         <h2 className="card-title">Getting started</h2>
         <p style={{ marginTop: 0, color: "var(--color-text-muted)" }}>
-          Interview booking and schedule views will appear here soon. In the
-          meantime, you can keep your name and skill tags up to date.
+          View your enrolled interview events on My events, or keep your name
+          and skill tags up to date on your profile.
         </p>
-        <Link to="/candidate/profile" className="btn btn-primary">
-          Edit profile
-        </Link>
+        <div className="form-actions-row">
+          <Link to="/candidate/events" className="btn btn-primary">
+            My events
+          </Link>
+          <Link to="/candidate/profile" className="btn btn-secondary">
+            Edit profile
+          </Link>
+        </div>
       </div>
     </div>
   );

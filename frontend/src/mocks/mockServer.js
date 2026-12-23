@@ -1,5 +1,6 @@
 import {
   createInitialAvailability,
+  createInitialCandidateAvailability,
   createInitialEnrollments,
   createInitialEvents,
   createInitialRounds,
@@ -9,6 +10,8 @@ import {
 
 const STORAGE_KEY = "trialkeeper_mock_users";
 const AVAILABILITY_STORAGE_KEY = "trialkeeper_mock_availability";
+const CANDIDATE_AVAILABILITY_STORAGE_KEY =
+  "trialkeeper_mock_candidate_availability";
 const EVENTS_STORAGE_KEY = "trialkeeper_mock_events";
 const WORKING_HOURS_STORAGE_KEY = "trialkeeper_mock_working_hours";
 const ROUNDS_STORAGE_KEY = "trialkeeper_mock_rounds";
@@ -593,13 +596,24 @@ export async function handleMockRequest(path, options = {}) {
     );
 
     if (path === "/api/events" && method === "GET") {
-      if (decoded.role !== "coordinator") {
-        return eventError(403, "FORBIDDEN", "You cannot view events.");
+      if (decoded.role === "coordinator") {
+        const list = events
+          .filter((e) => e.coordinatorId === decoded.userId)
+          .sort((a, b) => a.startDate.localeCompare(b.startDate));
+        return jsonResponse(200, { events: list });
       }
-      const list = events
-        .filter((e) => e.coordinatorId === decoded.userId)
-        .sort((a, b) => a.startDate.localeCompare(b.startDate));
-      return jsonResponse(200, { events: list });
+      if (decoded.role === "candidate") {
+        const enrolledEventIds = new Set(
+          enrollments
+            .filter((en) => en.candidateId === decoded.userId)
+            .map((en) => en.eventId)
+        );
+        const list = events
+          .filter((e) => e.isActive && enrolledEventIds.has(e.id))
+          .sort((a, b) => a.startDate.localeCompare(b.startDate));
+        return jsonResponse(200, { events: list });
+      }
+      return eventError(403, "FORBIDDEN", "You cannot view events.");
     }
 
     if (path === "/api/events" && method === "POST") {
@@ -643,9 +657,22 @@ export async function handleMockRequest(path, options = {}) {
     const eventMatch = /^\/api\/events\/([^/]+)$/.exec(path);
     if (eventMatch) {
       const eventId = eventMatch[1];
-      const index = events.findIndex(
-        (e) => e.id === eventId && e.coordinatorId === decoded.userId
-      );
+      let index = -1;
+      if (decoded.role === "coordinator") {
+        index = events.findIndex(
+          (e) => e.id === eventId && e.coordinatorId === decoded.userId
+        );
+      } else if (decoded.role === "candidate") {
+        const isEnrolled = enrollments.some(
+          (en) => en.eventId === eventId && en.candidateId === decoded.userId
+        );
+        if (isEnrolled) {
+          index = events.findIndex((e) => e.id === eventId && e.isActive);
+        }
+      } else {
+        return eventError(403, "FORBIDDEN", "You cannot view this event.");
+      }
+
       if (index === -1) {
         return eventError(404, "EVENT_NOT_FOUND", "Event not found.");
       }
@@ -1096,6 +1123,112 @@ export async function handleMockRequest(path, options = {}) {
           message: "Candidate enrollment removed successfully.",
           eventId,
           candidateId,
+        });
+      }
+    }
+
+    const candAvailMatch =
+      /^\/api\/events\/([^/]+)\/my-availability(?:\/([^/]+))?$/.exec(path);
+    if (candAvailMatch) {
+      if (decoded.role !== "candidate") {
+        return jsonResponse(403, {
+          message: "You do not have permission to access this resource.",
+        });
+      }
+      const eventId = candAvailMatch[1];
+      const slotIdParam = candAvailMatch[2];
+
+      const isEnrolled = enrollments.some(
+        (en) => en.eventId === eventId && en.candidateId === decoded.userId
+      );
+      const targetEvent = events.find((e) => e.id === eventId && e.isActive);
+      if (!isEnrolled || !targetEvent) {
+        return eventError(404, "EVENT_NOT_FOUND", "Event not found.");
+      }
+
+      const candSlots = loadCollection(
+        CANDIDATE_AVAILABILITY_STORAGE_KEY,
+        createInitialCandidateAvailability
+      );
+
+      if (!slotIdParam && method === "GET") {
+        const list = candSlots
+          .filter(
+            (s) => s.event_id === eventId && s.candidate_id === decoded.userId
+          )
+          .sort((a, b) => Date.parse(a.start_time) - Date.parse(b.start_time))
+          .map(toPublicSlot);
+        return jsonResponse(200, { availability: list });
+      }
+
+      if (!slotIdParam && method === "POST") {
+        const { startTime, endTime } = body || {};
+        if (!isValidTimestamp(startTime) || !isValidTimestamp(endTime)) {
+          return jsonResponse(400, {
+            message:
+              "startTime and endTime must be valid ISO 8601 timestamps with a timezone.",
+          });
+        }
+        const startMs = Date.parse(startTime);
+        const endMs = Date.parse(endTime);
+        if (endMs <= startMs) {
+          return jsonResponse(400, {
+            message: "endTime must be later than startTime.",
+          });
+        }
+
+        const overlaps = candSlots.some(
+          (s) =>
+            s.event_id === eventId &&
+            s.candidate_id === decoded.userId &&
+            Date.parse(s.start_time) < endMs &&
+            Date.parse(s.end_time) > startMs
+        );
+        if (overlaps) {
+          return jsonResponse(409, {
+            message: "This availability overlaps an existing slot.",
+          });
+        }
+
+        const newSlot = {
+          id: candSlots.reduce((max, s) => Math.max(max, s.id), 0) + 1,
+          event_id: eventId,
+          candidate_id: decoded.userId,
+          start_time: startTime,
+          end_time: endTime,
+          created_at: new Date().toISOString(),
+        };
+        candSlots.push(newSlot);
+        saveCollection(CANDIDATE_AVAILABILITY_STORAGE_KEY, candSlots);
+        return jsonResponse(201, {
+          message: "Availability created successfully.",
+          availability: toPublicSlot(newSlot),
+        });
+      }
+
+      if (slotIdParam && method === "DELETE") {
+        if (!/^[1-9]\d*$/.test(slotIdParam)) {
+          return jsonResponse(400, {
+            message: "Availability id must be a positive integer.",
+          });
+        }
+        const slotId = Number(slotIdParam);
+        const idx = candSlots.findIndex(
+          (s) =>
+            s.id === slotId &&
+            s.event_id === eventId &&
+            s.candidate_id === decoded.userId &&
+            Date.parse(s.start_time) > Date.now()
+        );
+        if (idx === -1) {
+          return jsonResponse(404, {
+            message: "Future availability slot not found.",
+          });
+        }
+        candSlots.splice(idx, 1);
+        saveCollection(CANDIDATE_AVAILABILITY_STORAGE_KEY, candSlots);
+        return jsonResponse(200, {
+          message: "Availability deleted successfully.",
         });
       }
     }

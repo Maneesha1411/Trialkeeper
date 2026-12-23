@@ -145,3 +145,16 @@ export function createInitialEnrollments() {
     },
   ];
 }
+
+export function createInitialCandidateAvailability() {
+  return [
+    {
+      id: 1,
+      event_id: "1",
+      candidate_id: 1,
+      start_time: "2027-01-11T04:30:00.000Z",
+      end_time: "2027-01-11T07:30:00.000Z",
+      created_at: "2026-12-22T09:00:00.000Z",
+    },
+  ];
+}

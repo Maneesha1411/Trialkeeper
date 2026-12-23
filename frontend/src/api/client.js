@@ -102,7 +102,7 @@ export function normalizeAvailability(slot) {
 
 // Temporary helper until the backend returns plain YYYY-MM-DD strings
 // instead of ISO timestamps for startDate and endDate.
-export function formatEventDate(value) {
+export function formatEventDate(value, timeZone) {
   if (typeof value !== "string") return "";
   if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
     return value;
@@ -110,6 +110,18 @@ export function formatEventDate(value) {
   const parsed = new Date(value);
   if (Number.isNaN(parsed.getTime())) {
     return value;
+  }
+  if (timeZone) {
+    try {
+      return new Intl.DateTimeFormat("en-CA", {
+        timeZone,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }).format(parsed);
+    } catch {
+      // Fall back to local date if timeZone is invalid.
+    }
   }
   const pad = (n) => String(n).padStart(2, "0");
   return `${parsed.getFullYear()}-${pad(parsed.getMonth() + 1)}-${pad(
@@ -122,12 +134,15 @@ export function normalizeEvent(event) {
   return {
     ...event,
     id: String(event.id),
-    startDate: formatEventDate(event.startDate),
-    endDate: formatEventDate(event.endDate),
+    startDate: formatEventDate(event.startDate, event.timeZone),
+    endDate: formatEventDate(event.endDate, event.timeZone),
   };
 }
 
-async function request(path, { method = "GET", body, auth = true } = {}) {
+async function request(
+  path,
+  { method = "GET", body, auth = true, notFoundFallback = "" } = {}
+) {
   const headers = {};
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
@@ -167,7 +182,10 @@ async function request(path, { method = "GET", body, auth = true } = {}) {
   }
 
   if (!response.ok) {
-    const message = extractErrorMessage(data, response.status);
+    const message =
+      response.status === 404 && !data && notFoundFallback
+        ? notFoundFallback
+        : extractErrorMessage(data, response.status);
     const firstError =
       Array.isArray(data?.errors) && data.errors.length > 0
         ? data.errors[0]
@@ -395,5 +413,45 @@ export const api = {
       method: "POST",
       body: { eventId },
     });
+  },
+
+  // PROPOSED API - not in backend yet
+  async getCandidateAvailability(eventId) {
+    const data = await request(`/api/events/${eventId}/my-availability`, {
+      method: "GET",
+      notFoundFallback: "Availability for candidates isn't available yet.",
+    });
+    return {
+      availability: Array.isArray(data.availability)
+        ? data.availability.map(normalizeAvailability)
+        : [],
+    };
+  },
+
+  // PROPOSED API - not in backend yet
+  async createCandidateAvailability(eventId, { startTime, endTime }) {
+    const data = await request(`/api/events/${eventId}/my-availability`, {
+      method: "POST",
+      body: { startTime, endTime },
+      notFoundFallback: "Availability for candidates isn't available yet.",
+    });
+    return {
+      message: data.message,
+      availability: normalizeAvailability(data.availability),
+    };
+  },
+
+  // PROPOSED API - not in backend yet
+  async deleteCandidateAvailability(eventId, slotId) {
+    const data = await request(
+      `/api/events/${eventId}/my-availability/${slotId}`,
+      {
+        method: "DELETE",
+        notFoundFallback: "Availability for candidates isn't available yet.",
+      }
+    );
+    return {
+      message: data.message,
+    };
   },
 };
