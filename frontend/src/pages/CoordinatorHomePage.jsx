@@ -14,12 +14,17 @@ export function CoordinatorHomePage() {
       <div className="card">
         <h2 className="card-title">Getting started</h2>
         <p style={{ marginTop: 0, color: "var(--color-text-muted)" }}>
-          Event setup, candidate enrollment, and schedule generation will appear
-          here soon. You can manage your account details from your profile.
+          Create and configure interview events on the Events page, or manage
+          your account details from your profile.
         </p>
-        <Link to="/coordinator/profile" className="btn btn-primary">
-          Edit profile
-        </Link>
+        <div className="form-actions-row">
+          <Link to="/coordinator/events" className="btn btn-primary">
+            Manage events
+          </Link>
+          <Link to="/coordinator/profile" className="btn btn-secondary">
+            Edit profile
+          </Link>
+        </div>
       </div>
     </div>
   );

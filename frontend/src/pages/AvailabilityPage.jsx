@@ -4,6 +4,8 @@ import timeGridPlugin from "@fullcalendar/timegrid";
 import listPlugin from "@fullcalendar/list";
 import interactionPlugin from "@fullcalendar/interaction";
 import { api } from "../api/client";
+import { AlertBanner } from "../components/AlertBanner";
+import { ConfirmModal } from "../components/ConfirmModal";
 import { EmptyState, ErrorState, LoadingState } from "../components/StatusViews";
 
 function toLocalDateTimeInput(date) {
@@ -140,21 +142,12 @@ export default function AvailabilityPage() {
     }
   }, []);
 
+  const clearActionError = useCallback(() => setActionError(""), []);
+  const clearActionSuccess = useCallback(() => setActionSuccess(""), []);
+
   useEffect(() => {
     loadAvailability();
   }, [loadAvailability]);
-
-  useEffect(() => {
-    if (!actionError) return;
-    const timer = setTimeout(() => setActionError(""), 6000);
-    return () => clearTimeout(timer);
-  }, [actionError]);
-
-  useEffect(() => {
-    if (!actionSuccess) return;
-    const timer = setTimeout(() => setActionSuccess(""), 6000);
-    return () => clearTimeout(timer);
-  }, [actionSuccess]);
 
   useEffect(() => {
     const mediaQuery = window.matchMedia("(max-width: 719px)");
@@ -336,33 +329,16 @@ export default function AvailabilityPage() {
         <span className="availability-tz">Timezone: {localTimeZone}</span>
       </div>
 
-      {actionError && (
-        <div className="alert alert-error" role="alert">
-          <span>{actionError}</span>
-          <button
-            type="button"
-            className="alert-close"
-            aria-label="Close error message"
-            onClick={() => setActionError("")}
-          >
-            &times;
-          </button>
-        </div>
-      )}
-
-      {actionSuccess && (
-        <div className="alert alert-success" role="status">
-          <span>{actionSuccess}</span>
-          <button
-            type="button"
-            className="alert-close"
-            aria-label="Close success message"
-            onClick={() => setActionSuccess("")}
-          >
-            &times;
-          </button>
-        </div>
-      )}
+      <AlertBanner
+        type="error"
+        message={actionError}
+        onClose={clearActionError}
+      />
+      <AlertBanner
+        type="success"
+        message={actionSuccess}
+        onClose={clearActionSuccess}
+      />
 
       {slots.length === 0 && (
         <div style={{ marginBottom: "var(--space-4)" }}>
@@ -475,34 +451,19 @@ export default function AvailabilityPage() {
         </div>
       </div>
 
-      {slotToDelete && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true">
-          <div className="modal-card">
-            <h2 className="card-title">Delete availability slot?</h2>
-            <p style={{ margin: 0, color: "var(--color-text-muted)" }}>
-              {formatSlotRange(slotToDelete.startTime, slotToDelete.endTime)}
-            </p>
-            <div className="modal-actions">
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={() => setSlotToDelete(null)}
-                disabled={deleting}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="btn btn-danger"
-                onClick={handleConfirmDelete}
-                disabled={deleting}
-              >
-                {deleting ? "Deleting..." : "Delete slot"}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <ConfirmModal
+        open={Boolean(slotToDelete)}
+        title="Delete availability slot?"
+        message={
+          slotToDelete
+            ? formatSlotRange(slotToDelete.startTime, slotToDelete.endTime)
+            : ""
+        }
+        confirmLabel={deleting ? "Deleting..." : "Delete slot"}
+        busy={deleting}
+        onConfirm={handleConfirmDelete}
+        onCancel={() => setSlotToDelete(null)}
+      />
     </div>
   );
 }

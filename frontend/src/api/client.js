@@ -95,6 +95,33 @@ export function normalizeAvailability(slot) {
   };
 }
 
+// Temporary helper until the backend returns plain YYYY-MM-DD strings
+// instead of ISO timestamps for startDate and endDate.
+export function formatEventDate(value) {
+  if (typeof value !== "string") return "";
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    return value;
+  }
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) {
+    return value;
+  }
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${parsed.getFullYear()}-${pad(parsed.getMonth() + 1)}-${pad(
+    parsed.getDate()
+  )}`;
+}
+
+export function normalizeEvent(event) {
+  if (!event) return null;
+  return {
+    ...event,
+    id: String(event.id),
+    startDate: formatEventDate(event.startDate),
+    endDate: formatEventDate(event.endDate),
+  };
+}
+
 async function request(path, { method = "GET", body, auth = true } = {}) {
   const headers = {};
   if (body !== undefined) {
@@ -224,5 +251,127 @@ export const api = {
     return {
       message: data.message,
     };
+  },
+
+  async getEvents() {
+    const data = await request("/api/events", { method: "GET" });
+    return {
+      events: Array.isArray(data.events) ? data.events.map(normalizeEvent) : [],
+    };
+  },
+
+  async getEventById(id) {
+    const data = await request(`/api/events/${id}`, { method: "GET" });
+    return {
+      event: normalizeEvent(data.event),
+    };
+  },
+
+  async createEvent(payload) {
+    const data = await request("/api/events", {
+      method: "POST",
+      body: payload,
+    });
+    return {
+      event: normalizeEvent(data.event),
+    };
+  },
+
+  async updateEvent(id, payload) {
+    const data = await request(`/api/events/${id}`, {
+      method: "PATCH",
+      body: payload,
+    });
+    return {
+      event: normalizeEvent(data.event),
+    };
+  },
+
+  async getWorkingHours(eventId) {
+    const data = await request(`/api/events/${eventId}/working-hours`, {
+      method: "GET",
+    });
+    return {
+      workingHours: Array.isArray(data.workingHours) ? data.workingHours : [],
+    };
+  },
+
+  async createWorkingHour(eventId, payload) {
+    const data = await request(`/api/events/${eventId}/working-hours`, {
+      method: "POST",
+      body: payload,
+    });
+    return {
+      workingHour: data.workingHour,
+    };
+  },
+
+  async deleteWorkingHour(eventId, workingHourId) {
+    return request(`/api/events/${eventId}/working-hours/${workingHourId}`, {
+      method: "DELETE",
+    });
+  },
+
+  async getRounds(eventId) {
+    const data = await request(`/api/events/${eventId}/rounds`, {
+      method: "GET",
+    });
+    return {
+      rounds: Array.isArray(data.rounds) ? data.rounds : [],
+    };
+  },
+
+  async createRound(eventId, payload) {
+    const data = await request(`/api/events/${eventId}/rounds`, {
+      method: "POST",
+      body: payload,
+    });
+    return {
+      round: data.round,
+    };
+  },
+
+  async updateRound(eventId, roundId, payload) {
+    const data = await request(
+      `/api/events/${eventId}/rounds/${encodeURIComponent(roundId)}`,
+      {
+        method: "PATCH",
+        body: payload,
+      }
+    );
+    return {
+      round: data.round,
+    };
+  },
+
+  async deleteRound(eventId, roundId) {
+    return request(
+      `/api/events/${eventId}/rounds/${encodeURIComponent(roundId)}`,
+      {
+        method: "DELETE",
+      }
+    );
+  },
+
+  async getEventCandidates(eventId) {
+    const data = await request(`/api/events/${eventId}/candidates`, {
+      method: "GET",
+    });
+    return {
+      candidates: Array.isArray(data.candidates) ? data.candidates : [],
+    };
+  },
+
+  async enrollCandidate(eventId, candidateId) {
+    return request(`/api/events/${eventId}/candidates`, {
+      method: "POST",
+      body: { candidateId },
+    });
+  },
+
+  async removeCandidate(eventId, candidateId) {
+    return request(`/api/events/${eventId}/candidates/${candidateId}`, {
+      method: "DELETE",
+    });
   },
 };

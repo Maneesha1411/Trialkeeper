@@ -68,3 +68,80 @@ export function createInitialAvailability() {
     },
   ];
 }
+
+export function createInitialEvents() {
+  return [
+    {
+      id: "1",
+      coordinatorId: 3,
+      name: "Winter Engineering Hiring Drive",
+      timeZone: "Asia/Kolkata",
+      startDate: "2027-01-11",
+      endDate: "2027-01-15",
+      candidateBufferMinutes: 15,
+      interviewerBufferMinutes: 10,
+      isActive: true,
+      createdAt: "2026-12-20T09:00:00.000Z",
+    },
+    {
+      id: "2",
+      coordinatorId: 3,
+      name: "Frontend Specialist Cohort",
+      timeZone: "Asia/Kolkata",
+      startDate: "2027-02-01",
+      endDate: "2027-02-03",
+      candidateBufferMinutes: 10,
+      interviewerBufferMinutes: 10,
+      isActive: false,
+      createdAt: "2026-12-21T11:30:00.000Z",
+    },
+  ];
+}
+
+export function createInitialWorkingHours() {
+  return [
+    {
+      id: "1",
+      eventId: "1",
+      dayOfWeek: "MONDAY",
+      startTime: "09:00:00",
+      endTime: "17:00:00",
+    },
+    {
+      id: "2",
+      eventId: "1",
+      dayOfWeek: "TUESDAY",
+      startTime: "09:00:00",
+      endTime: "17:00:00",
+    },
+  ];
+}
+
+export function createInitialRounds() {
+  return [
+    {
+      eventId: "1",
+      roundId: "Technical Screen",
+      order: 1,
+      durationMinutes: 45,
+      requiredSkills: ["JavaScript", "React"],
+    },
+    {
+      eventId: "1",
+      roundId: "System Design",
+      order: 2,
+      durationMinutes: 60,
+      requiredSkills: ["System Design", "SQL"],
+    },
+  ];
+}
+
+export function createInitialEnrollments() {
+  return [
+    {
+      eventId: "1",
+      candidateId: 1,
+      enrolledAt: "2026-12-22T08:15:00.000Z",
+    },
+  ];
+}

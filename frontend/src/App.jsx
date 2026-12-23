@@ -16,6 +16,8 @@ import { CoordinatorLayout } from "./layouts/CoordinatorLayout";
 import { InterviewerLayout } from "./layouts/InterviewerLayout";
 import { CandidateHomePage } from "./pages/CandidateHomePage";
 import { CoordinatorHomePage } from "./pages/CoordinatorHomePage";
+import { EventDetailPage } from "./pages/EventDetailPage";
+import { EventsPage } from "./pages/EventsPage";
 import { InterviewerHomePage } from "./pages/InterviewerHomePage";
 import { LoginPage } from "./pages/LoginPage";
 import { ProfilePage } from "./pages/ProfilePage";
@@ -90,6 +92,8 @@ export function App() {
           <Route element={<ProtectedRoute allowedRoles={["coordinator"]} />}>
             <Route path="/coordinator" element={<CoordinatorLayout />}>
               <Route index element={<CoordinatorHomePage />} />
+              <Route path="events" element={<EventsPage />} />
+              <Route path="events/:id" element={<EventDetailPage />} />
               <Route path="profile" element={<ProfilePage />} />
             </Route>
           </Route>

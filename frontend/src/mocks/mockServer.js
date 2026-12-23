@@ -1,7 +1,18 @@
-import { createInitialAvailability, DEMO_USERS } from "./mockData";
+import {
+  createInitialAvailability,
+  createInitialEnrollments,
+  createInitialEvents,
+  createInitialRounds,
+  createInitialWorkingHours,
+  DEMO_USERS,
+} from "./mockData";
 
 const STORAGE_KEY = "trialkeeper_mock_users";
 const AVAILABILITY_STORAGE_KEY = "trialkeeper_mock_availability";
+const EVENTS_STORAGE_KEY = "trialkeeper_mock_events";
+const WORKING_HOURS_STORAGE_KEY = "trialkeeper_mock_working_hours";
+const ROUNDS_STORAGE_KEY = "trialkeeper_mock_rounds";
+const ENROLLMENTS_STORAGE_KEY = "trialkeeper_mock_enrollments";
 
 function loadUsers() {
   try {
@@ -43,6 +54,104 @@ function saveAvailability(slots) {
   } catch {
     // Ignore storage errors.
   }
+}
+
+function loadCollection(key, initializer) {
+  try {
+    const raw = sessionStorage.getItem(key);
+    if (raw) {
+      return JSON.parse(raw);
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+  const initial = initializer();
+  saveCollection(key, initial);
+  return initial;
+}
+
+function saveCollection(key, items) {
+  try {
+    sessionStorage.setItem(key, JSON.stringify(items));
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+function eventError(status, code, message) {
+  return jsonResponse(status, { error: { code, message } });
+}
+
+const WEEKDAYS = new Set([
+  "MONDAY",
+  "TUESDAY",
+  "WEDNESDAY",
+  "THURSDAY",
+  "FRIDAY",
+  "SATURDAY",
+  "SUNDAY",
+]);
+
+function isValidEventDate(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    return false;
+  }
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  return (
+    Number.isFinite(parsed.getTime()) &&
+    parsed.toISOString().slice(0, 10) === value
+  );
+}
+
+function isValidTimeZone(value) {
+  if (typeof value !== "string" || !value.trim()) {
+    return false;
+  }
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: value.trim() });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function validateEventValues(values) {
+  if (typeof values.name !== "string" || !values.name.trim()) {
+    return "name must be a non-empty string.";
+  }
+  if (!isValidTimeZone(values.timeZone)) {
+    return "timeZone must be a valid IANA timezone.";
+  }
+  if (!isValidEventDate(values.startDate) || !isValidEventDate(values.endDate)) {
+    return "startDate and endDate must be valid dates in YYYY-MM-DD format.";
+  }
+  if (values.endDate < values.startDate) {
+    return "endDate must be on or after startDate.";
+  }
+  if (
+    !Number.isInteger(values.candidateBufferMinutes) ||
+    values.candidateBufferMinutes < 0
+  ) {
+    return "candidateBufferMinutes must be a non-negative integer.";
+  }
+  if (
+    !Number.isInteger(values.interviewerBufferMinutes) ||
+    values.interviewerBufferMinutes < 0
+  ) {
+    return "interviewerBufferMinutes must be a non-negative integer.";
+  }
+  return null;
+}
+
+function parseHhMm(value) {
+  if (
+    typeof value !== "string" ||
+    !/^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,6})?)?$/.test(value)
+  ) {
+    return null;
+  }
+  const [h, m, s = "0"] = value.split(":");
+  return Number(h) * 3600 + Number(m) * 60 + Number(s);
 }
 
 const ISO_WITH_TZ_REGEX =
@@ -454,6 +563,541 @@ export async function handleMockRequest(path, options = {}) {
       return jsonResponse(200, {
         message: "Availability deleted successfully.",
       });
+    }
+  }
+
+  if (path.startsWith("/api/events")) {
+    const authHeader = headers.Authorization || headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return jsonResponse(401, {
+        message: "Access denied. Please provide a valid token.",
+      });
+    }
+
+    const decoded = parseMockToken(authHeader);
+    if (!decoded) {
+      return jsonResponse(401, {
+        message: "Invalid or expired token.",
+      });
+    }
+
+    const events = loadCollection(EVENTS_STORAGE_KEY, createInitialEvents);
+    const workingHours = loadCollection(
+      WORKING_HOURS_STORAGE_KEY,
+      createInitialWorkingHours
+    );
+    const rounds = loadCollection(ROUNDS_STORAGE_KEY, createInitialRounds);
+    const enrollments = loadCollection(
+      ENROLLMENTS_STORAGE_KEY,
+      createInitialEnrollments
+    );
+
+    if (path === "/api/events" && method === "GET") {
+      if (decoded.role !== "coordinator") {
+        return eventError(403, "FORBIDDEN", "You cannot view events.");
+      }
+      const list = events
+        .filter((e) => e.coordinatorId === decoded.userId)
+        .sort((a, b) => a.startDate.localeCompare(b.startDate));
+      return jsonResponse(200, { events: list });
+    }
+
+    if (path === "/api/events" && method === "POST") {
+      if (decoded.role !== "coordinator") {
+        return jsonResponse(403, {
+          message: "You do not have permission to access this resource.",
+        });
+      }
+      const values = {
+        name: body?.name,
+        timeZone: body?.timeZone,
+        startDate: body?.startDate,
+        endDate: body?.endDate,
+        candidateBufferMinutes: body?.candidateBufferMinutes ?? 0,
+        interviewerBufferMinutes: body?.interviewerBufferMinutes ?? 0,
+      };
+      const err = validateEventValues(values);
+      if (err) {
+        return eventError(400, "INVALID_EVENT", err);
+      }
+      const nextId = String(
+        events.reduce((max, e) => Math.max(max, Number(e.id)), 0) + 1
+      );
+      const created = {
+        id: nextId,
+        coordinatorId: decoded.userId,
+        name: values.name.trim(),
+        timeZone: values.timeZone.trim(),
+        startDate: values.startDate,
+        endDate: values.endDate,
+        candidateBufferMinutes: values.candidateBufferMinutes,
+        interviewerBufferMinutes: values.interviewerBufferMinutes,
+        isActive: true,
+        createdAt: new Date().toISOString(),
+      };
+      events.push(created);
+      saveCollection(EVENTS_STORAGE_KEY, events);
+      return jsonResponse(201, { event: created });
+    }
+
+    const eventMatch = /^\/api\/events\/([^/]+)$/.exec(path);
+    if (eventMatch) {
+      const eventId = eventMatch[1];
+      const index = events.findIndex(
+        (e) => e.id === eventId && e.coordinatorId === decoded.userId
+      );
+      if (index === -1) {
+        return eventError(404, "EVENT_NOT_FOUND", "Event not found.");
+      }
+
+      if (method === "GET") {
+        return jsonResponse(200, { event: events[index] });
+      }
+
+      if (method === "PATCH") {
+        if (decoded.role !== "coordinator") {
+          return jsonResponse(403, {
+            message: "You do not have permission to access this resource.",
+          });
+        }
+        const current = events[index];
+        const merged = {
+          name: Object.hasOwn(body || {}, "name") ? body.name : current.name,
+          timeZone: Object.hasOwn(body || {}, "timeZone")
+            ? body.timeZone
+            : current.timeZone,
+          startDate: Object.hasOwn(body || {}, "startDate")
+            ? body.startDate
+            : current.startDate,
+          endDate: Object.hasOwn(body || {}, "endDate")
+            ? body.endDate
+            : current.endDate,
+          candidateBufferMinutes: Object.hasOwn(
+            body || {},
+            "candidateBufferMinutes"
+          )
+            ? body.candidateBufferMinutes
+            : current.candidateBufferMinutes,
+          interviewerBufferMinutes: Object.hasOwn(
+            body || {},
+            "interviewerBufferMinutes"
+          )
+            ? body.interviewerBufferMinutes
+            : current.interviewerBufferMinutes,
+        };
+        const err = validateEventValues(merged);
+        if (err) {
+          return eventError(400, "INVALID_EVENT", err);
+        }
+        if (
+          Object.hasOwn(body || {}, "isActive") &&
+          typeof body.isActive !== "boolean"
+        ) {
+          return eventError(
+            400,
+            "INVALID_EVENT",
+            "isActive must be a boolean."
+          );
+        }
+
+        const updated = {
+          ...current,
+          name: merged.name.trim(),
+          timeZone: merged.timeZone.trim(),
+          startDate: merged.startDate,
+          endDate: merged.endDate,
+          candidateBufferMinutes: merged.candidateBufferMinutes,
+          interviewerBufferMinutes: merged.interviewerBufferMinutes,
+          isActive: Object.hasOwn(body || {}, "isActive")
+            ? body.isActive
+            : current.isActive,
+        };
+        events[index] = updated;
+        saveCollection(EVENTS_STORAGE_KEY, events);
+        return jsonResponse(200, { event: updated });
+      }
+    }
+
+    const whMatch = /^\/api\/events\/([^/]+)\/working-hours(?:\/([^/]+))?$/.exec(
+      path
+    );
+    if (whMatch) {
+      if (decoded.role !== "coordinator") {
+        return jsonResponse(403, {
+          message: "You do not have permission to access this resource.",
+        });
+      }
+      const eventId = whMatch[1];
+      const whId = whMatch[2];
+      const owned = events.some(
+        (e) => e.id === eventId && e.coordinatorId === decoded.userId
+      );
+      if (!owned) {
+        return eventError(404, "EVENT_NOT_FOUND", "Event not found.");
+      }
+
+      if (!whId && method === "GET") {
+        return jsonResponse(200, {
+          workingHours: workingHours
+            .filter((w) => w.eventId === eventId)
+            .map(({ id, dayOfWeek, startTime, endTime }) => ({
+              id,
+              dayOfWeek,
+              startTime,
+              endTime,
+            })),
+        });
+      }
+
+      if (!whId && method === "POST") {
+        const dayOfWeek =
+          typeof body?.dayOfWeek === "string"
+            ? body.dayOfWeek.toUpperCase()
+            : "";
+        const startSec = parseHhMm(body?.startTime);
+        const endSec = parseHhMm(body?.endTime);
+        if (!WEEKDAYS.has(dayOfWeek)) {
+          return eventError(
+            400,
+            "INVALID_WORKING_HOURS",
+            "dayOfWeek must be a valid weekday."
+          );
+        }
+        if (startSec === null || endSec === null) {
+          return eventError(
+            400,
+            "INVALID_WORKING_HOURS",
+            "startTime and endTime must be valid local times in HH:MM format."
+          );
+        }
+        if (endSec <= startSec) {
+          return eventError(
+            400,
+            "INVALID_WORKING_HOURS",
+            "endTime must be later than startTime."
+          );
+        }
+        const nextId = String(
+          workingHours.reduce((max, w) => Math.max(max, Number(w.id)), 0) + 1
+        );
+        const created = {
+          id: nextId,
+          eventId,
+          dayOfWeek,
+          startTime:
+            body.startTime.length === 5
+              ? `${body.startTime}:00`
+              : body.startTime,
+          endTime:
+            body.endTime.length === 5 ? `${body.endTime}:00` : body.endTime,
+        };
+        workingHours.push(created);
+        saveCollection(WORKING_HOURS_STORAGE_KEY, workingHours);
+        return jsonResponse(201, {
+          workingHour: {
+            id: created.id,
+            dayOfWeek: created.dayOfWeek,
+            startTime: created.startTime,
+            endTime: created.endTime,
+          },
+        });
+      }
+
+      if (whId && method === "DELETE") {
+        const idx = workingHours.findIndex(
+          (w) => w.id === whId && w.eventId === eventId
+        );
+        if (idx === -1) {
+          return eventError(
+            404,
+            "WORKING_HOUR_NOT_FOUND",
+            "Working hour not found."
+          );
+        }
+        workingHours.splice(idx, 1);
+        saveCollection(WORKING_HOURS_STORAGE_KEY, workingHours);
+        return jsonResponse(200, {
+          message: "Working hour deleted successfully.",
+          workingHourId: whId,
+        });
+      }
+    }
+
+    const roundMatch = /^\/api\/events\/([^/]+)\/rounds(?:\/([^/]+))?$/.exec(
+      path
+    );
+    if (roundMatch) {
+      if (decoded.role !== "coordinator") {
+        return jsonResponse(403, {
+          message: "You do not have permission to access this resource.",
+        });
+      }
+      const eventId = roundMatch[1];
+      const roundIdParam = roundMatch[2]
+        ? decodeURIComponent(roundMatch[2])
+        : null;
+      const owned = events.some(
+        (e) => e.id === eventId && e.coordinatorId === decoded.userId
+      );
+      if (!owned) {
+        return eventError(404, "EVENT_NOT_FOUND", "Event not found.");
+      }
+
+      if (!roundIdParam && method === "GET") {
+        return jsonResponse(200, {
+          rounds: rounds
+            .filter((r) => r.eventId === eventId)
+            .sort((a, b) => a.order - b.order)
+            .map(({ roundId, order, durationMinutes, requiredSkills }) => ({
+              roundId,
+              order,
+              durationMinutes,
+              requiredSkills,
+            })),
+        });
+      }
+
+      if (!roundIdParam && method === "POST") {
+        const roundId =
+          typeof body?.roundId === "string" ? body.roundId.trim() : "";
+        if (!roundId || roundId.length > 100) {
+          return eventError(
+            400,
+            "INVALID_ROUND",
+            "roundId must be a non-empty string of at most 100 characters."
+          );
+        }
+        if (!Number.isInteger(body?.order) || body.order < 1) {
+          return eventError(
+            400,
+            "INVALID_ROUND",
+            "order must be a positive integer."
+          );
+        }
+        if (
+          !Number.isInteger(body?.durationMinutes) ||
+          body.durationMinutes < 1
+        ) {
+          return eventError(
+            400,
+            "INVALID_ROUND",
+            "durationMinutes must be a positive integer."
+          );
+        }
+        const duplicate = rounds.some(
+          (r) =>
+            r.eventId === eventId &&
+            (r.roundId === roundId || r.order === body.order)
+        );
+        if (duplicate) {
+          return eventError(
+            409,
+            "CONFIGURATION_CONFLICT",
+            "The requested event configuration conflicts with an existing entry."
+          );
+        }
+        const created = {
+          eventId,
+          roundId,
+          order: body.order,
+          durationMinutes: body.durationMinutes,
+          requiredSkills: Array.isArray(body.requiredSkills)
+            ? [...new Set(body.requiredSkills.map((s) => s.trim()))]
+            : [],
+        };
+        rounds.push(created);
+        saveCollection(ROUNDS_STORAGE_KEY, rounds);
+        return jsonResponse(201, {
+          round: {
+            roundId: created.roundId,
+            order: created.order,
+            durationMinutes: created.durationMinutes,
+            requiredSkills: created.requiredSkills,
+          },
+        });
+      }
+
+      if (roundIdParam && method === "PATCH") {
+        const idx = rounds.findIndex(
+          (r) => r.eventId === eventId && r.roundId === roundIdParam
+        );
+        if (idx === -1) {
+          return eventError(
+            404,
+            "ROUND_NOT_FOUND",
+            "Interview round not found."
+          );
+        }
+        const current = rounds[idx];
+        const nextOrder = Object.hasOwn(body || {}, "order")
+          ? body.order
+          : current.order;
+        const nextDuration = Object.hasOwn(body || {}, "durationMinutes")
+          ? body.durationMinutes
+          : current.durationMinutes;
+        if (!Number.isInteger(nextOrder) || nextOrder < 1) {
+          return eventError(
+            400,
+            "INVALID_ROUND",
+            "order must be a positive integer."
+          );
+        }
+        if (!Number.isInteger(nextDuration) || nextDuration < 1) {
+          return eventError(
+            400,
+            "INVALID_ROUND",
+            "durationMinutes must be a positive integer."
+          );
+        }
+        const orderConflict = rounds.some(
+          (r, i) =>
+            i !== idx && r.eventId === eventId && r.order === nextOrder
+        );
+        if (orderConflict) {
+          return eventError(
+            409,
+            "CONFIGURATION_CONFLICT",
+            "The requested event configuration conflicts with an existing entry."
+          );
+        }
+        const updated = {
+          ...current,
+          order: nextOrder,
+          durationMinutes: nextDuration,
+          requiredSkills: Object.hasOwn(body || {}, "requiredSkills")
+            ? [...new Set(body.requiredSkills.map((s) => s.trim()))]
+            : current.requiredSkills,
+        };
+        rounds[idx] = updated;
+        saveCollection(ROUNDS_STORAGE_KEY, rounds);
+        return jsonResponse(200, {
+          round: {
+            roundId: updated.roundId,
+            order: updated.order,
+            durationMinutes: updated.durationMinutes,
+            requiredSkills: updated.requiredSkills,
+          },
+        });
+      }
+
+      if (roundIdParam && method === "DELETE") {
+        const idx = rounds.findIndex(
+          (r) => r.eventId === eventId && r.roundId === roundIdParam
+        );
+        if (idx === -1) {
+          return eventError(
+            404,
+            "ROUND_NOT_FOUND",
+            "Interview round not found."
+          );
+        }
+        rounds.splice(idx, 1);
+        saveCollection(ROUNDS_STORAGE_KEY, rounds);
+        return jsonResponse(200, {
+          message: "Interview round deleted successfully.",
+          roundId: roundIdParam,
+        });
+      }
+    }
+
+    const candMatch =
+      /^\/api\/events\/([^/]+)\/candidates(?:\/([^/]+))?$/.exec(path);
+    if (candMatch) {
+      if (decoded.role !== "coordinator") {
+        return jsonResponse(403, {
+          message: "You do not have permission to access this resource.",
+        });
+      }
+      const eventId = candMatch[1];
+      const candIdParam = candMatch[2];
+      const owned = events.some(
+        (e) => e.id === eventId && e.coordinatorId === decoded.userId
+      );
+      if (!owned) {
+        return eventError(404, "EVENT_NOT_FOUND", "Event not found.");
+      }
+
+      if (!candIdParam && method === "GET") {
+        const list = enrollments
+          .filter((en) => en.eventId === eventId)
+          .map((en) => {
+            const candidate = users.find(
+              (u) => u.id === en.candidateId && u.role === "candidate"
+            );
+            return candidate
+              ? {
+                  candidateId: candidate.id,
+                  name: candidate.name,
+                  email: candidate.email,
+                  enrolledAt: en.enrolledAt,
+                }
+              : null;
+          })
+          .filter(Boolean);
+        return jsonResponse(200, { candidates: list });
+      }
+
+      if (!candIdParam && method === "POST") {
+        const candidateId = body?.candidateId;
+        if (!Number.isSafeInteger(candidateId) || candidateId < 1) {
+          return eventError(
+            400,
+            "INVALID_ENROLLMENT",
+            "candidateId must be a positive integer."
+          );
+        }
+        const target = users.find((u) => u.id === candidateId);
+        if (!target) {
+          return eventError(404, "CANDIDATE_NOT_FOUND", "Candidate not found.");
+        }
+        if (target.role !== "candidate") {
+          return eventError(
+            422,
+            "USER_NOT_A_CANDIDATE",
+            "Only users with the candidate role can be enrolled."
+          );
+        }
+        if (
+          enrollments.some(
+            (en) => en.eventId === eventId && en.candidateId === candidateId
+          )
+        ) {
+          return eventError(
+            409,
+            "CANDIDATE_ALREADY_ENROLLED",
+            "This candidate is already enrolled in the event."
+          );
+        }
+        const created = {
+          eventId,
+          candidateId,
+          enrolledAt: new Date().toISOString(),
+        };
+        enrollments.push(created);
+        saveCollection(ENROLLMENTS_STORAGE_KEY, enrollments);
+        return jsonResponse(201, { enrollment: created });
+      }
+
+      if (candIdParam && method === "DELETE") {
+        const candidateId = Number(candIdParam);
+        const idx = enrollments.findIndex(
+          (en) => en.eventId === eventId && en.candidateId === candidateId
+        );
+        if (idx === -1) {
+          return eventError(
+            404,
+            "ENROLLMENT_NOT_FOUND",
+            "Candidate is not enrolled in this event."
+          );
+        }
+        enrollments.splice(idx, 1);
+        saveCollection(ENROLLMENTS_STORAGE_KEY, enrollments);
+        return jsonResponse(200, {
+          message: "Candidate enrollment removed successfully.",
+          eventId,
+          candidateId,
+        });
+      }
     }
   }
 
