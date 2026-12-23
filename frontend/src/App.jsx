@@ -1,6 +1,8 @@
+import { lazy, Suspense } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { ProtectedRoute } from "./components/ProtectedRoute";
 import {
+  LoadingState,
   SessionErrorScreen,
   SessionLoadingScreen,
 } from "./components/StatusViews";
@@ -18,6 +20,8 @@ import { InterviewerHomePage } from "./pages/InterviewerHomePage";
 import { LoginPage } from "./pages/LoginPage";
 import { ProfilePage } from "./pages/ProfilePage";
 import { RegisterPage } from "./pages/RegisterPage";
+
+const AvailabilityPage = lazy(() => import("./pages/AvailabilityPage"));
 
 function RootRedirect() {
   const {
@@ -69,6 +73,16 @@ export function App() {
           <Route element={<ProtectedRoute allowedRoles={["interviewer"]} />}>
             <Route path="/interviewer" element={<InterviewerLayout />}>
               <Route index element={<InterviewerHomePage />} />
+              <Route
+                path="availability"
+                element={
+                  <Suspense
+                    fallback={<LoadingState message="Loading calendar..." />}
+                  >
+                    <AvailabilityPage />
+                  </Suspense>
+                }
+              />
               <Route path="profile" element={<ProfilePage />} />
             </Route>
           </Route>

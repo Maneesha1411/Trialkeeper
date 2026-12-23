@@ -1,6 +1,7 @@
-import { DEMO_USERS } from "./mockData";
+import { createInitialAvailability, DEMO_USERS } from "./mockData";
 
 const STORAGE_KEY = "trialkeeper_mock_users";
+const AVAILABILITY_STORAGE_KEY = "trialkeeper_mock_availability";
 
 function loadUsers() {
   try {
@@ -20,6 +21,47 @@ function saveUsers(users) {
   } catch {
     // Ignore storage errors.
   }
+}
+
+function loadAvailability() {
+  try {
+    const raw = sessionStorage.getItem(AVAILABILITY_STORAGE_KEY);
+    if (raw) {
+      return JSON.parse(raw);
+    }
+  } catch {
+    // Ignore storage errors and fall back to initial demo slots.
+  }
+  const initial = createInitialAvailability();
+  saveAvailability(initial);
+  return initial;
+}
+
+function saveAvailability(slots) {
+  try {
+    sessionStorage.setItem(AVAILABILITY_STORAGE_KEY, JSON.stringify(slots));
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+const ISO_WITH_TZ_REGEX =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(Z|([+-])(\d{2}):(\d{2}))$/;
+
+function isValidTimestamp(value) {
+  if (typeof value !== "string" || !ISO_WITH_TZ_REGEX.test(value)) {
+    return false;
+  }
+  return !Number.isNaN(Date.parse(value));
+}
+
+function toPublicSlot(slot) {
+  return {
+    id: slot.id,
+    start_time: slot.start_time,
+    end_time: slot.end_time,
+    created_at: slot.created_at,
+  };
 }
 
 function jsonResponse(status, data) {
@@ -281,6 +323,138 @@ export async function handleMockRequest(path, options = {}) {
         skill_tags: [...target.skill_tags],
       },
     });
+  }
+
+  if (path.startsWith("/api/availability")) {
+    const authHeader = headers.Authorization || headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return jsonResponse(401, {
+        message: "Access denied. Please provide a valid token.",
+      });
+    }
+
+    const decoded = parseMockToken(authHeader);
+    if (!decoded) {
+      return jsonResponse(401, {
+        message: "Invalid or expired token.",
+      });
+    }
+
+    if (decoded.role !== "interviewer") {
+      return jsonResponse(403, {
+        message: "You do not have permission to access this resource.",
+      });
+    }
+
+    const slots = loadAvailability();
+
+    if (path === "/api/availability" && method === "GET") {
+      const ownSlots = slots
+        .filter((s) => s.interviewer_id === decoded.userId)
+        .sort((a, b) => Date.parse(a.start_time) - Date.parse(b.start_time))
+        .map(toPublicSlot);
+
+      return jsonResponse(200, { availability: ownSlots });
+    }
+
+    if (path === "/api/availability" && method === "POST") {
+      const { startTime, endTime } = body || {};
+      const requestFields =
+        body && typeof body === "object" ? Object.keys(body) : [];
+
+      if (
+        !body ||
+        typeof body !== "object" ||
+        Array.isArray(body) ||
+        requestFields.some((f) => !["startTime", "endTime"].includes(f))
+      ) {
+        return jsonResponse(400, {
+          message: "Request body must contain only startTime and endTime.",
+        });
+      }
+
+      if (!isValidTimestamp(startTime) || !isValidTimestamp(endTime)) {
+        return jsonResponse(400, {
+          message:
+            "startTime and endTime must be valid ISO 8601 timestamps with a timezone.",
+        });
+      }
+
+      const startMs = Date.parse(startTime);
+      const endMs = Date.parse(endTime);
+      if (endMs <= startMs) {
+        return jsonResponse(400, {
+          message: "endTime must be later than startTime.",
+        });
+      }
+
+      const overlaps = slots.some(
+        (s) =>
+          s.interviewer_id === decoded.userId &&
+          Date.parse(s.start_time) < endMs &&
+          Date.parse(s.end_time) > startMs
+      );
+      if (overlaps) {
+        return jsonResponse(409, {
+          message: "This availability overlaps an existing slot.",
+        });
+      }
+
+      const newSlot = {
+        id: slots.reduce((max, s) => Math.max(max, s.id), 0) + 1,
+        interviewer_id: decoded.userId,
+        start_time: startTime,
+        end_time: endTime,
+        created_at: new Date().toISOString(),
+        hasBooking: false,
+      };
+
+      slots.push(newSlot);
+      saveAvailability(slots);
+
+      return jsonResponse(201, {
+        message: "Availability created successfully.",
+        availability: toPublicSlot(newSlot),
+      });
+    }
+
+    const deleteMatch = /^\/api\/availability\/([^/]+)$/.exec(path);
+    if (deleteMatch && method === "DELETE") {
+      const idParam = deleteMatch[1];
+      if (!/^[1-9]\d*$/.test(idParam)) {
+        return jsonResponse(400, {
+          message: "Availability id must be a positive integer.",
+        });
+      }
+
+      const slotId = Number(idParam);
+      const slotIndex = slots.findIndex(
+        (s) =>
+          s.id === slotId &&
+          s.interviewer_id === decoded.userId &&
+          Date.parse(s.start_time) > Date.now()
+      );
+
+      if (slotIndex === -1) {
+        return jsonResponse(404, {
+          message: "Future availability slot not found.",
+        });
+      }
+
+      if (slots[slotIndex].hasBooking) {
+        return jsonResponse(409, {
+          message:
+            "Availability with an active hold or confirmed booking cannot be deleted.",
+        });
+      }
+
+      slots.splice(slotIndex, 1);
+      saveAvailability(slots);
+
+      return jsonResponse(200, {
+        message: "Availability deleted successfully.",
+      });
+    }
   }
 
   return jsonResponse(404, { message: "Endpoint not found." });

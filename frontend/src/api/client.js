@@ -85,6 +85,16 @@ export function normalizeUser(user) {
   };
 }
 
+export function normalizeAvailability(slot) {
+  if (!slot) return null;
+  return {
+    id: slot.id,
+    startTime: slot.startTime ?? slot.start_time,
+    endTime: slot.endTime ?? slot.end_time,
+    createdAt: slot.createdAt ?? slot.created_at,
+  };
+}
+
 async function request(path, { method = "GET", body, auth = true } = {}) {
   const headers = {};
   if (body !== undefined) {
@@ -184,6 +194,35 @@ export const api = {
     return {
       message: data.message,
       user: normalizeUser(data.user),
+    };
+  },
+
+  async getAvailability() {
+    const data = await request("/api/availability", { method: "GET" });
+    return {
+      availability: Array.isArray(data.availability)
+        ? data.availability.map(normalizeAvailability)
+        : [],
+    };
+  },
+
+  async createAvailability({ startTime, endTime }) {
+    const data = await request("/api/availability", {
+      method: "POST",
+      body: { startTime, endTime },
+    });
+    return {
+      message: data.message,
+      availability: normalizeAvailability(data.availability),
+    };
+  },
+
+  async deleteAvailability(id) {
+    const data = await request(`/api/availability/${id}`, {
+      method: "DELETE",
+    });
+    return {
+      message: data.message,
     };
   },
 };

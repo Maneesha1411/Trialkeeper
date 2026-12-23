@@ -2,6 +2,7 @@ import { AppShell } from "../components/AppShell";
 
 const NAV_ITEMS = [
   { to: "/interviewer", label: "Home", end: true },
+  { to: "/interviewer/availability", label: "Availability" },
   { to: "/interviewer/profile", label: "Profile" },
 ];
 
