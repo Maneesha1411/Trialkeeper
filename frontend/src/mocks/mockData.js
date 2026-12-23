@@ -158,3 +158,49 @@ export function createInitialCandidateAvailability() {
     },
   ];
 }
+
+export function createInitialEventSlots() {
+  return [
+    {
+      availabilityId: "101",
+      eventId: "1",
+      startTime: "2027-01-11T04:30:00.000Z",
+      endTime: "2027-01-11T05:15:00.000Z",
+      takenByOther: false,
+    },
+    {
+      availabilityId: "102",
+      eventId: "1",
+      startTime: "2027-01-11T06:00:00.000Z",
+      endTime: "2027-01-11T06:45:00.000Z",
+      takenByOther: false,
+    },
+    {
+      availabilityId: "103",
+      eventId: "1",
+      startTime: "2027-01-12T05:00:00.000Z",
+      endTime: "2027-01-12T05:45:00.000Z",
+      takenByOther: false,
+    },
+    {
+      availabilityId: "104",
+      eventId: "1",
+      startTime: "2027-01-12T08:00:00.000Z",
+      endTime: "2027-01-12T08:45:00.000Z",
+      takenByOther: true,
+    },
+  ];
+}
+
+export function createInitialBookings() {
+  return [
+    {
+      id: "1",
+      availabilityId: "100",
+      candidateId: 1,
+      startTime: "2027-01-14T05:30:00.000Z",
+      endTime: "2027-01-14T06:15:00.000Z",
+      createdAt: "2026-12-22T10:00:00.000Z",
+    },
+  ];
+}

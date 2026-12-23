@@ -1,8 +1,10 @@
 import {
   createInitialAvailability,
+  createInitialBookings,
   createInitialCandidateAvailability,
   createInitialEnrollments,
   createInitialEvents,
+  createInitialEventSlots,
   createInitialRounds,
   createInitialWorkingHours,
   DEMO_USERS,
@@ -12,6 +14,9 @@ const STORAGE_KEY = "trialkeeper_mock_users";
 const AVAILABILITY_STORAGE_KEY = "trialkeeper_mock_availability";
 const CANDIDATE_AVAILABILITY_STORAGE_KEY =
   "trialkeeper_mock_candidate_availability";
+const EVENT_SLOTS_STORAGE_KEY = "trialkeeper_mock_event_slots";
+const HOLDS_STORAGE_KEY = "trialkeeper_mock_holds";
+const BOOKINGS_STORAGE_KEY = "trialkeeper_mock_bookings";
 const EVENTS_STORAGE_KEY = "trialkeeper_mock_events";
 const WORKING_HOURS_STORAGE_KEY = "trialkeeper_mock_working_hours";
 const ROUNDS_STORAGE_KEY = "trialkeeper_mock_rounds";
@@ -1231,6 +1236,257 @@ export async function handleMockRequest(path, options = {}) {
           message: "Availability deleted successfully.",
         });
       }
+    }
+
+    const slotsMatch = /^\/api\/events\/([^/]+)\/slots$/.exec(path);
+    if (slotsMatch && method === "GET") {
+      if (decoded.role !== "candidate") {
+        return jsonResponse(403, {
+          message: "You do not have permission to access this resource.",
+        });
+      }
+      const eventId = slotsMatch[1];
+      const isEnrolled = enrollments.some(
+        (en) => en.eventId === eventId && en.candidateId === decoded.userId
+      );
+      const targetEvent = events.find((e) => e.id === eventId && e.isActive);
+      if (!isEnrolled || !targetEvent) {
+        return eventError(404, "EVENT_NOT_FOUND", "Event not found.");
+      }
+
+      const allSlots = loadCollection(
+        EVENT_SLOTS_STORAGE_KEY,
+        createInitialEventSlots
+      );
+      const bookings = loadCollection(
+        BOOKINGS_STORAGE_KEY,
+        createInitialBookings
+      );
+      const bookedIds = new Set(bookings.map((b) => String(b.availabilityId)));
+
+      const freeSlots = allSlots
+        .filter((s) => s.eventId === eventId && !bookedIds.has(s.availabilityId))
+        .map(({ availabilityId, startTime, endTime }) => ({
+          availabilityId,
+          startTime,
+          endTime,
+        }));
+
+      return jsonResponse(200, { slots: freeSlots });
+    }
+  }
+
+  if (path.startsWith("/api/bookings")) {
+    const authHeader = headers.Authorization || headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return jsonResponse(401, {
+        message: "Access denied. Please provide a valid token.",
+      });
+    }
+
+    const decoded = parseMockToken(authHeader);
+    if (!decoded) {
+      return jsonResponse(401, {
+        message: "Invalid or expired token.",
+      });
+    }
+
+    if (decoded.role !== "candidate") {
+      return jsonResponse(403, {
+        message: "You do not have permission to access this resource.",
+      });
+    }
+
+    const allSlots = loadCollection(
+      EVENT_SLOTS_STORAGE_KEY,
+      createInitialEventSlots
+    );
+    const holds = loadCollection(HOLDS_STORAGE_KEY, () => []);
+    const bookings = loadCollection(
+      BOOKINGS_STORAGE_KEY,
+      createInitialBookings
+    );
+
+    if (path === "/api/bookings/me" && method === "GET") {
+      const own = bookings
+        .filter((b) => b.candidateId === decoded.userId)
+        .sort((a, b) => Date.parse(a.startTime) - Date.parse(b.startTime))
+        .map(({ id, availabilityId, startTime, endTime }) => ({
+          id,
+          availabilityId,
+          startTime,
+          endTime,
+        }));
+      return jsonResponse(200, { bookings: own });
+    }
+
+    if (path === "/api/bookings/holds" && method === "POST") {
+      const availabilityId = body?.availabilityId;
+      if (
+        typeof availabilityId !== "string" ||
+        !/^[1-9]\d*$/.test(availabilityId)
+      ) {
+        return jsonResponse(400, {
+          message: "Provide a valid availabilityId.",
+        });
+      }
+
+      const slot = allSlots.find((s) => s.availabilityId === availabilityId);
+      if (!slot) {
+        return jsonResponse(404, {
+          message: "Availability slot not found.",
+        });
+      }
+
+      if (Date.parse(slot.startTime) <= Date.now()) {
+        return jsonResponse(409, {
+          message: "Past availability slots cannot be held.",
+        });
+      }
+
+      if (bookings.some((b) => String(b.availabilityId) === availabilityId)) {
+        return jsonResponse(409, {
+          message: "This availability slot is already booked.",
+        });
+      }
+
+      if (slot.takenByOther) {
+        return jsonResponse(409, {
+          message: "This availability slot is held by another candidate.",
+        });
+      }
+
+      const nowMs = Date.now();
+      const activeHolds = holds.filter((h) => Date.parse(h.expiresAt) > nowMs);
+      const existing = activeHolds.find(
+        (h) => h.availabilityId === availabilityId
+      );
+
+      if (existing) {
+        if (existing.candidateId !== decoded.userId) {
+          return jsonResponse(409, {
+            message: "This availability slot is held by another candidate.",
+          });
+        }
+        saveCollection(HOLDS_STORAGE_KEY, activeHolds);
+        return jsonResponse(200, {
+          message: "Availability slot is already held by you.",
+          hold: {
+            availabilityId,
+            expiresAt: existing.expiresAt,
+          },
+        });
+      }
+
+      const shortHold =
+        sessionStorage.getItem("trialkeeper_mock_short_hold") === "true";
+      const durationMs = shortHold ? 10 * 1000 : 5 * 60 * 1000;
+      const createdAt = new Date(nowMs).toISOString();
+      const expiresAt = new Date(nowMs + durationMs).toISOString();
+
+      activeHolds.push({
+        availabilityId,
+        candidateId: decoded.userId,
+        expiresAt,
+        createdAt,
+      });
+      saveCollection(HOLDS_STORAGE_KEY, activeHolds);
+
+      return jsonResponse(201, {
+        message: "Availability slot held for five minutes.",
+        hold: {
+          availability_id: availabilityId,
+          candidate_id: decoded.userId,
+          expires_at: expiresAt,
+          created_at: createdAt,
+        },
+      });
+    }
+
+    if (path === "/api/bookings/confirm" && method === "POST") {
+      const availabilityId = body?.availabilityId;
+      if (
+        typeof availabilityId !== "string" ||
+        !/^[1-9]\d*$/.test(availabilityId)
+      ) {
+        return jsonResponse(400, {
+          message: "Provide a valid availabilityId.",
+        });
+      }
+
+      const slot = allSlots.find((s) => s.availabilityId === availabilityId);
+      if (!slot) {
+        return jsonResponse(404, {
+          message: "Availability slot not found.",
+        });
+      }
+
+      if (Date.parse(slot.startTime) <= Date.now()) {
+        return jsonResponse(409, {
+          message: "Past availability slots cannot be booked.",
+        });
+      }
+
+      if (bookings.some((b) => String(b.availabilityId) === availabilityId)) {
+        return jsonResponse(409, {
+          message: "This availability slot is already booked.",
+        });
+      }
+
+      if (slot.takenByOther) {
+        return jsonResponse(409, {
+          message: "This availability slot is held by another candidate.",
+        });
+      }
+
+      const holdIdx = holds.findIndex((h) => h.availabilityId === availabilityId);
+      if (holdIdx === -1) {
+        return jsonResponse(409, {
+          message: "No active hold exists for this availability slot.",
+        });
+      }
+
+      const hold = holds[holdIdx];
+      if (Date.parse(hold.expiresAt) <= Date.now()) {
+        holds.splice(holdIdx, 1);
+        saveCollection(HOLDS_STORAGE_KEY, holds);
+        return jsonResponse(410, {
+          message: "The availability hold has expired.",
+        });
+      }
+
+      if (hold.candidateId !== decoded.userId) {
+        return jsonResponse(409, {
+          message: "This availability slot is held by another candidate.",
+        });
+      }
+
+      const nextId = String(
+        bookings.reduce((max, b) => Math.max(max, Number(b.id)), 0) + 1
+      );
+      const createdAt = new Date().toISOString();
+      const newBooking = {
+        id: nextId,
+        availabilityId,
+        candidateId: decoded.userId,
+        startTime: slot.startTime,
+        endTime: slot.endTime,
+        createdAt,
+      };
+      bookings.push(newBooking);
+      holds.splice(holdIdx, 1);
+      saveCollection(BOOKINGS_STORAGE_KEY, bookings);
+      saveCollection(HOLDS_STORAGE_KEY, holds);
+
+      return jsonResponse(201, {
+        message: "Interview booking confirmed.",
+        booking: {
+          id: newBooking.id,
+          availability_id: availabilityId,
+          candidate_id: decoded.userId,
+          created_at: createdAt,
+        },
+      });
     }
   }
 

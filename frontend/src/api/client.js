@@ -454,4 +454,77 @@ export const api = {
       message: data.message,
     };
   },
+
+  // PROPOSED API - not in backend yet
+  async getEventSlots(eventId) {
+    const data = await request(`/api/events/${eventId}/slots`, {
+      method: "GET",
+      notFoundFallback: "Booking isn't available yet.",
+    });
+    return {
+      slots: Array.isArray(data.slots)
+        ? data.slots.map((s) => ({
+            availabilityId: String(s.availabilityId),
+            startTime: s.startTime,
+            endTime: s.endTime,
+          }))
+        : [],
+    };
+  },
+
+  // PROPOSED API - not in backend yet
+  async getMyBookings() {
+    const data = await request("/api/bookings/me", {
+      method: "GET",
+      notFoundFallback: "Booking isn't available yet.",
+    });
+    return {
+      bookings: Array.isArray(data.bookings)
+        ? data.bookings.map((b) => ({
+            id: String(b.id),
+            availabilityId: String(b.availabilityId),
+            startTime: b.startTime,
+            endTime: b.endTime,
+          }))
+        : [],
+    };
+  },
+
+  async createBookingHold(availabilityId) {
+    const data = await request("/api/bookings/holds", {
+      method: "POST",
+      body: { availabilityId: String(availabilityId) },
+    });
+    const rawHold = data.hold || {};
+    return {
+      message: data.message,
+      hold: {
+        availabilityId: String(
+          rawHold.availabilityId ?? rawHold.availability_id ?? availabilityId
+        ),
+        expiresAt: rawHold.expiresAt ?? rawHold.expires_at,
+      },
+    };
+  },
+
+  async confirmBooking(availabilityId) {
+    const data = await request("/api/bookings/confirm", {
+      method: "POST",
+      body: { availabilityId: String(availabilityId) },
+    });
+    const rawBooking = data.booking || {};
+    return {
+      message: data.message,
+      booking: {
+        id: String(rawBooking.id),
+        availabilityId: String(
+          rawBooking.availabilityId ??
+            rawBooking.availability_id ??
+            availabilityId
+        ),
+        candidateId: rawBooking.candidateId ?? rawBooking.candidate_id,
+        createdAt: rawBooking.createdAt ?? rawBooking.created_at,
+      },
+    };
+  },
 };

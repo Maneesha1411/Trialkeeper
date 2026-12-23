@@ -16,6 +16,7 @@ import { CoordinatorLayout } from "./layouts/CoordinatorLayout";
 import { InterviewerLayout } from "./layouts/InterviewerLayout";
 import { CandidateEventsPage } from "./pages/CandidateEventsPage";
 import { CandidateHomePage } from "./pages/CandidateHomePage";
+import { CandidateInterviewsPage } from "./pages/CandidateInterviewsPage";
 import { CoordinatorHomePage } from "./pages/CoordinatorHomePage";
 import { EventDetailPage } from "./pages/EventDetailPage";
 import { EventsPage } from "./pages/EventsPage";
@@ -83,6 +84,7 @@ export function App() {
                   </Suspense>
                 }
               />
+              <Route path="interviews" element={<CandidateInterviewsPage />} />
               <Route path="profile" element={<ProfilePage />} />
             </Route>
           </Route>

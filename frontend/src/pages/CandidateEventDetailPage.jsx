@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { api } from "../api/client";
+import { api, USE_MOCKS } from "../api/client";
+import { AlertBanner } from "../components/AlertBanner";
 import { AvailabilityCalendar } from "../components/AvailabilityCalendar";
 import { EmptyState, ErrorState, LoadingState } from "../components/StatusViews";
+import { useAuth } from "../context/AuthContext";
 import {
   doTimeZonesDifferForEvent,
   getBrowserTimeZone,
@@ -25,23 +27,149 @@ function getTodayInTimeZone(timeZone) {
   }
 }
 
+function getEventDayKey(isoString, timeZone) {
+  try {
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(new Date(isoString));
+  } catch {
+    return isoString.slice(0, 10);
+  }
+}
+
+function formatDayHeading(isoString, timeZone) {
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      timeZone,
+      weekday: "short",
+      day: "numeric",
+      month: "short",
+      year: "numeric",
+    }).format(new Date(isoString));
+  } catch {
+    return isoString.slice(0, 10);
+  }
+}
+
+function formatTimeRangeInZone(startIso, endIso, timeZone) {
+  try {
+    const fmt = new Intl.DateTimeFormat(undefined, {
+      timeZone,
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+    return `${fmt.format(new Date(startIso))} - ${fmt.format(
+      new Date(endIso)
+    )}`;
+  } catch {
+    return `${startIso} - ${endIso}`;
+  }
+}
+
+function formatSlotDateTimeInZone(startIso, endIso, timeZone) {
+  return `${formatDayHeading(startIso, timeZone)}, ${formatTimeRangeInZone(
+    startIso,
+    endIso,
+    timeZone
+  )}`;
+}
+
+function formatCountdown(msRemaining) {
+  const totalSeconds = Math.max(0, Math.ceil(msRemaining / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${minutes}:${String(seconds).padStart(2, "0")}`;
+}
+
+function isTakenConflictMessage(message) {
+  const lower = (message || "").toLowerCase();
+  return (
+    lower.includes("already booked") ||
+    lower.includes("held by another candidate") ||
+    lower.includes("no longer available")
+  );
+}
+
+function getHoldStorageKey(userId, eventId) {
+  return `trialkeeper_hold_${userId}_${eventId}`;
+}
+
+function readStoredHold(key) {
+  try {
+    const raw = sessionStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed?.expiresAt || Date.parse(parsed.expiresAt) <= Date.now()) {
+      sessionStorage.removeItem(key);
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 export default function CandidateEventDetailPage() {
   const { id: eventId } = useParams();
+  const { user } = useAuth();
+  const holdStorageKey = user?.id ? getHoldStorageKey(user.id, eventId) : null;
+
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const [event, setEvent] = useState(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
+
+  // Booking section state (independent from AvailabilityCalendar)
+  const [slots, setSlots] = useState([]);
+  const [myBookings, setMyBookings] = useState([]);
+  const [slotsLoading, setSlotsLoading] = useState(false);
+  const [slotsError, setSlotsError] = useState("");
+
+  const [activeHold, setActiveHold] = useState(() =>
+    holdStorageKey ? readStoredHold(holdStorageKey) : null
+  );
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [holdingSlotId, setHoldingSlotId] = useState(null);
+  const [confirming, setConfirming] = useState(false);
+  const [bookingError, setBookingError] = useState("");
+  const [bookingSuccess, setBookingSuccess] = useState("");
+  const [hadConfirmNetworkError, setHadConfirmNetworkError] = useState(false);
+
+  const [shortHoldDemo, setShortHoldDemo] = useState(() => {
+    try {
+      return sessionStorage.getItem("trialkeeper_mock_short_hold") === "true";
+    } catch {
+      return false;
+    }
+  });
+
+  const clearBookingError = useCallback(() => setBookingError(""), []);
+  const clearBookingSuccess = useCallback(() => setBookingSuccess(""), []);
 
   const loadEvent = useCallback(async () => {
     setLoading(true);
     setLoadError("");
     try {
       const data = await api.getEventById(eventId);
+      if (!isMountedRef.current) return;
       setEvent(data.event);
     } catch (err) {
+      if (!isMountedRef.current) return;
       setLoadError(err.message || "Could not load event details.");
     } finally {
-      setLoading(false);
+      if (isMountedRef.current) {
+        setLoading(false);
+      }
     }
   }, [eventId]);
 
@@ -49,16 +177,34 @@ export default function CandidateEventDetailPage() {
     loadEvent();
   }, [loadEvent]);
 
-  const loadSlots = useCallback(
-    () => api.getCandidateAvailability(eventId),
-    [eventId]
-  );
-  const createSlot = useCallback(
-    (payload) => api.createCandidateAvailability(eventId, payload),
-    [eventId]
-  );
-  const deleteSlot = useCallback(
-    (slotId) => api.deleteCandidateAvailability(eventId, slotId),
+  const loadBookingData = useCallback(
+    async ({ silent = false } = {}) => {
+      if (!silent) {
+        setSlotsLoading(true);
+      }
+      setSlotsError("");
+      try {
+        const [slotsRes, bookingsRes] = await Promise.all([
+          api.getEventSlots(eventId),
+          api.getMyBookings().catch((err) => {
+            if (err.status === 404) throw err;
+            return { bookings: [] };
+          }),
+        ]);
+        if (!isMountedRef.current) return;
+        setSlots(slotsRes.slots);
+        setMyBookings(bookingsRes.bookings);
+      } catch (err) {
+        if (!isMountedRef.current) return;
+        if (!silent) {
+          setSlotsError(err.message || "Could not load available slots.");
+        }
+      } finally {
+        if (!silent && isMountedRef.current) {
+          setSlotsLoading(false);
+        }
+      }
+    },
     [eventId]
   );
 
@@ -91,6 +237,203 @@ export default function CandidateEventDetailPage() {
     };
   }, [event]);
 
+  useEffect(() => {
+    if (event && !isEventEnded) {
+      loadBookingData();
+    }
+  }, [event, isEventEnded, loadBookingData]);
+
+  const clearStoredHold = useCallback(() => {
+    setActiveHold(null);
+    setHadConfirmNetworkError(false);
+    if (holdStorageKey) {
+      try {
+        sessionStorage.removeItem(holdStorageKey);
+      } catch {
+        // Ignore storage errors.
+      }
+    }
+  }, [holdStorageKey]);
+
+  // Countdown timer for active hold; cleans up on unmount.
+  useEffect(() => {
+    if (!activeHold?.expiresAt) return;
+
+    const updateTimer = () => {
+      const current = Date.now();
+      setNowMs(current);
+      if (Date.parse(activeHold.expiresAt) <= current) {
+        clearStoredHold();
+        setBookingError("Your hold expired");
+        loadBookingData({ silent: true });
+      }
+    };
+
+    updateTimer();
+    const interval = setInterval(updateTimer, 1000);
+    return () => clearInterval(interval);
+  }, [activeHold, clearStoredHold, loadBookingData]);
+
+  const loadSlots = useCallback(
+    () => api.getCandidateAvailability(eventId),
+    [eventId]
+  );
+  const createSlot = useCallback(
+    (payload) => api.createCandidateAvailability(eventId, payload),
+    [eventId]
+  );
+  const deleteSlot = useCallback(
+    (slotId) => api.deleteCandidateAvailability(eventId, slotId),
+    [eventId]
+  );
+
+  const groupedBookableSlots = useMemo(() => {
+    if (!slots.length || !event) return [];
+    const sorted = [...slots].sort(
+      (a, b) => Date.parse(a.startTime) - Date.parse(b.startTime)
+    );
+    const groups = [];
+    const byKey = new Map();
+    for (const slot of sorted) {
+      const key = getEventDayKey(slot.startTime, event.timeZone);
+      let group = byKey.get(key);
+      if (!group) {
+        group = {
+          key,
+          heading: formatDayHeading(slot.startTime, event.timeZone),
+          items: [],
+        };
+        byKey.set(key, group);
+        groups.push(group);
+      }
+      group.items.push(slot);
+    }
+    return groups;
+  }, [slots, event]);
+
+  async function handleHoldSlot(slot) {
+    if (holdingSlotId || confirming || activeHold) return;
+    setBookingError("");
+    setBookingSuccess("");
+    setHoldingSlotId(slot.availabilityId);
+
+    try {
+      const data = await api.createBookingHold(String(slot.availabilityId));
+      if (!isMountedRef.current) return;
+      const holdObj = {
+        availabilityId: String(data.hold.availabilityId),
+        expiresAt: data.hold.expiresAt,
+        startTime: slot.startTime,
+        endTime: slot.endTime,
+      };
+      setActiveHold(holdObj);
+      setNowMs(Date.now());
+      setHadConfirmNetworkError(false);
+      if (holdStorageKey) {
+        try {
+          sessionStorage.setItem(holdStorageKey, JSON.stringify(holdObj));
+        } catch {
+          // Ignore storage errors.
+        }
+      }
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      if (err.status === 409) {
+        setBookingError(
+          isTakenConflictMessage(err.message)
+            ? "This slot was just taken. Please choose another."
+            : err.message
+        );
+        await loadBookingData({ silent: true });
+      } else {
+        setBookingError(err.message || "Could not hold this slot.");
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setHoldingSlotId(null);
+      }
+    }
+  }
+
+  async function handleConfirmHold() {
+    if (!activeHold || confirming) return;
+    setBookingError("");
+    setBookingSuccess("");
+    setConfirming(true);
+
+    const confirmedLabel =
+      activeHold.startTime && activeHold.endTime && event
+        ? ` for ${formatSlotDateTimeInZone(
+            activeHold.startTime,
+            activeHold.endTime,
+            event.timeZone
+          )}`
+        : "";
+
+    try {
+      if (hadConfirmNetworkError) {
+        const bookingsRes = await api.getMyBookings();
+        if (!isMountedRef.current) return;
+        setMyBookings(bookingsRes.bookings);
+        const alreadyConfirmed = bookingsRes.bookings.some(
+          (b) => String(b.availabilityId) === String(activeHold.availabilityId)
+        );
+        if (alreadyConfirmed) {
+          clearStoredHold();
+          setBookingSuccess(`Interview booking confirmed${confirmedLabel}.`);
+          await loadBookingData({ silent: true });
+          return;
+        }
+      }
+
+      const data = await api.confirmBooking(String(activeHold.availabilityId));
+      if (!isMountedRef.current) return;
+      clearStoredHold();
+      setBookingSuccess(
+        confirmedLabel
+          ? `Interview booking confirmed${confirmedLabel}.`
+          : data.message || "Interview booking confirmed."
+      );
+      await loadBookingData({ silent: true });
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      if (err.isNetworkError) {
+        setHadConfirmNetworkError(true);
+        setBookingError(err.message);
+      } else if (err.status === 410) {
+        clearStoredHold();
+        setBookingError("Your hold expired");
+        await loadBookingData({ silent: true });
+      } else if (err.status === 409) {
+        clearStoredHold();
+        setBookingError(
+          isTakenConflictMessage(err.message)
+            ? "This slot was just taken. Please choose another."
+            : err.message
+        );
+        await loadBookingData({ silent: true });
+      } else {
+        setBookingError(err.message || "Could not confirm booking.");
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setConfirming(false);
+      }
+    }
+  }
+
+  function handleShortHoldToggle(checked) {
+    setShortHoldDemo(checked);
+    try {
+      sessionStorage.setItem(
+        "trialkeeper_mock_short_hold",
+        checked ? "true" : "false"
+      );
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
   if (loading) {
     return <LoadingState message="Loading event..." />;
   }
@@ -115,6 +458,10 @@ export default function CandidateEventDetailPage() {
       </div>
     );
   }
+
+  const remainingMs = activeHold
+    ? Math.max(0, Date.parse(activeHold.expiresAt) - nowMs)
+    : 0;
 
   return (
     <div>
@@ -155,6 +502,170 @@ export default function CandidateEventDetailPage() {
             : "No availability slots yet. Drag on the calendar or use the form to add your free time."
         }
       />
+
+      {!isEventEnded && (
+        <div className="card" style={{ marginTop: "var(--space-6)" }}>
+          <div className="schedule-summary-bar">
+            <div>
+              <h2 className="card-title" style={{ marginBottom: "var(--space-1)" }}>
+                Book interview
+              </h2>
+              <p className="event-meta">
+                Times are shown in {event.timeZone}.
+              </p>
+            </div>
+            {USE_MOCKS && (
+              <label
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "var(--space-2)",
+                  fontSize: "var(--font-size-xs)",
+                  color: "var(--color-text-muted)",
+                  cursor: "pointer",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={shortHoldDemo}
+                  onChange={(e) => handleShortHoldToggle(e.target.checked)}
+                />
+                Short 10s hold (demo)
+              </label>
+            )}
+          </div>
+
+          <AlertBanner
+            type="error"
+            message={bookingError}
+            autoHideMs={0}
+            onClose={clearBookingError}
+          />
+          <AlertBanner
+            type="success"
+            message={bookingSuccess}
+            onClose={clearBookingSuccess}
+          />
+
+          {bookingSuccess && (
+            <div style={{ marginBottom: "var(--space-4)" }}>
+              <Link to="/candidate/interviews" className="btn btn-secondary">
+                View My interviews
+              </Link>
+            </div>
+          )}
+
+          {activeHold && (
+            <div
+              className="demo-box"
+              style={{ marginTop: 0, marginBottom: "var(--space-4)" }}
+            >
+              <div className="schedule-summary-bar" style={{ marginBottom: "var(--space-2)" }}>
+                <div>
+                  <strong style={{ color: "var(--color-text)" }}>
+                    Held slot:{" "}
+                    {activeHold.startTime && activeHold.endTime
+                      ? formatSlotDateTimeInZone(
+                          activeHold.startTime,
+                          activeHold.endTime,
+                          event.timeZone
+                        )
+                      : `Slot #${activeHold.availabilityId}`}
+                  </strong>
+                  <p className="event-meta">
+                    Expires in {formatCountdown(remainingMs)}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={confirming}
+                  onClick={handleConfirmHold}
+                >
+                  {confirming
+                    ? "Confirming..."
+                    : hadConfirmNetworkError
+                      ? "Retry confirm"
+                      : "Confirm booking"}
+                </button>
+              </div>
+              <p className="form-hint">
+                An unconfirmed hold is released automatically when the timer
+                expires.
+              </p>
+            </div>
+          )}
+
+          {slotsLoading ? (
+            <LoadingState message="Loading available slots..." />
+          ) : slotsError ? (
+            <ErrorState message={slotsError} onRetry={() => loadBookingData()} />
+          ) : groupedBookableSlots.length === 0 ? (
+            <EmptyState message="No open interview slots are available right now." />
+          ) : (
+            groupedBookableSlots.map((group) => (
+              <div key={group.key} className="schedule-day-group">
+                <h3 className="schedule-day-title">{group.heading}</h3>
+                <div className="config-list">
+                  {group.items.map((slot) => {
+                    const isThisHeld =
+                      activeHold &&
+                      String(activeHold.availabilityId) ===
+                        String(slot.availabilityId);
+                    const hasOtherHold = Boolean(activeHold) && !isThisHeld;
+                    const overlapsBooking = myBookings.some(
+                      (b) =>
+                        Date.parse(b.startTime) < Date.parse(slot.endTime) &&
+                        Date.parse(b.endTime) > Date.parse(slot.startTime)
+                    );
+                    const isDisabled =
+                      Boolean(holdingSlotId) ||
+                      confirming ||
+                      Boolean(activeHold) ||
+                      overlapsBooking;
+
+                    return (
+                      <div key={slot.availabilityId} className="config-row">
+                        <div>
+                          <strong>
+                            {formatTimeRangeInZone(
+                              slot.startTime,
+                              slot.endTime,
+                              event.timeZone
+                            )}
+                          </strong>
+                          {hasOtherHold && (
+                            <p className="event-meta">
+                              Confirm this slot or wait for the hold to expire.
+                            </p>
+                          )}
+                          {overlapsBooking && !hasOtherHold && (
+                            <p className="event-meta">
+                              You already have an interview at this time.
+                            </p>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          disabled={isDisabled}
+                          onClick={() => handleHoldSlot(slot)}
+                        >
+                          {holdingSlotId === slot.availabilityId
+                            ? "Holding..."
+                            : isThisHeld
+                              ? "Held"
+                              : "Hold slot"}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      )}
     </div>
   );
 }

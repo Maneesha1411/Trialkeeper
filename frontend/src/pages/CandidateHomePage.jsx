@@ -21,6 +21,9 @@ export function CandidateHomePage() {
           <Link to="/candidate/events" className="btn btn-primary">
             My events
           </Link>
+          <Link to="/candidate/interviews" className="btn btn-secondary">
+            My interviews
+          </Link>
           <Link to="/candidate/profile" className="btn btn-secondary">
             Edit profile
           </Link>
