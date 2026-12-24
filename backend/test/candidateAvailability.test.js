@@ -17,6 +17,9 @@ let nextQueryError;
 let availabilityRows;
 let deleteRowCount;
 let slotRows;
+let blockedSlotRows;
+let candidateBookingRows;
+let roundRow;
 
 const tokenFor = (userId, role) =>
   jwt.sign({ userId, role }, testJwtSecret, { expiresIn: "5m" });
@@ -75,10 +78,15 @@ beforeEach(() => {
   slotRows = [
     {
       id: "55",
-      start_time: "2027-02-01T10:00:00.000Z",
-      end_time: "2027-02-01T11:00:00.000Z",
+      interviewer_id: 31,
+      start_time: "2027-02-01T09:00:00.000Z",
+      end_time: "2027-02-01T12:00:00.000Z",
+      db_now: "2026-12-24T07:00:00.000Z",
     },
   ];
+  blockedSlotRows = [];
+  candidateBookingRows = [];
+  roundRow = { duration_minutes: 30 };
 
   pool.query = async (sql, values = []) => {
     const normalized = sql.replace(/\s+/g, " ").trim();
@@ -124,8 +132,17 @@ beforeEach(() => {
     if (normalized.startsWith("DELETE FROM event_candidate_availability")) {
       return { rows: deleteRowCount > 0 ? [{ id: values[0] }] : [] };
     }
+    if (normalized.includes("FROM event_rounds")) {
+      return { rows: roundRow ? [roundRow] : [] };
+    }
     if (normalized.includes("FROM interviewer_availability a")) {
       return { rows: slotRows };
+    }
+    if (normalized.includes("FROM interview_bookings b") && normalized.includes("FROM availability_holds h")) {
+      return { rows: blockedSlotRows };
+    }
+    if (normalized.includes("FROM interview_bookings b") && normalized.includes("b.candidate_id = $3")) {
+      return { rows: candidateBookingRows };
     }
     throw new Error(`Unexpected query: ${normalized}`);
   };
@@ -267,7 +284,15 @@ test("candidate deletes future availability and rejects invalid id or missing sl
   assert.equal(missing.status, 404);
 });
 
-test("GET /api/events/:id/slots returns available future slots excluding booked and others' holds", async () => {
+test("GET /api/events/:id/slots returns free sub-intervals excluding confirmed bookings and others' holds", async () => {
+  blockedSlotRows = [
+    {
+      interviewer_id: 31,
+      start_time: "2027-02-01T10:00:00.000Z",
+      end_time: "2027-02-01T10:30:00.000Z",
+    },
+  ];
+
   const response = await request("GET", "/api/events/12/slots", {
     token: tokenFor(21, "candidate"),
   });
@@ -277,17 +302,81 @@ test("GET /api/events/:id/slots returns available future slots excluding booked 
   assert.deepEqual(result.slots, [
     {
       availabilityId: "55",
-      startTime: "2027-02-01T10:00:00.000Z",
-      endTime: "2027-02-01T11:00:00.000Z",
+      startTime: "2027-02-01T09:00:00.000Z",
+      endTime: "2027-02-01T10:00:00.000Z",
+    },
+    {
+      availabilityId: "55",
+      startTime: "2027-02-01T10:30:00.000Z",
+      endTime: "2027-02-01T12:00:00.000Z",
     },
   ]);
-  assert.match(queries[1].sql, /NOT EXISTS.*FROM interview_bookings/s);
-  assert.match(queries[1].sql, /NOT EXISTS.*FROM availability_holds/s);
-  assert.match(queries[1].sql, /candidate_id <> \$3/);
-  assert.deepEqual(queries[1].values, [
+  const blockedQuery = queries.find((q) => q.sql.includes("FROM interview_bookings b"));
+  assert.ok(blockedQuery);
+  assert.match(blockedQuery.sql, /b\.status = 'confirmed'/);
+  assert.match(blockedQuery.sql, /h\.candidate_id <> \$3/);
+  assert.deepEqual(blockedQuery.values, [
     "2027-02-01T00:00:00.000Z",
     "2027-02-04T00:00:00.000Z",
     21,
+  ]);
+});
+
+test("GET /api/events/:id/slots filters sub-intervals shorter than round duration when roundId is provided", async () => {
+  blockedSlotRows = [
+    {
+      interviewer_id: 31,
+      start_time: "2027-02-01T09:15:00.000Z",
+      end_time: "2027-02-01T10:00:00.000Z",
+    },
+  ];
+  roundRow = { duration_minutes: 30 };
+
+  const response = await request("GET", "/api/events/12/slots?roundId=screen", {
+    token: tokenFor(21, "candidate"),
+  });
+  const result = await response.json();
+
+  assert.equal(response.status, 200);
+  // 09:00-09:15 is only 15m and filtered out; 10:00-12:00 remains.
+  assert.deepEqual(result.slots, [
+    {
+      availabilityId: "55",
+      startTime: "2027-02-01T10:00:00.000Z",
+      endTime: "2027-02-01T12:00:00.000Z",
+    },
+  ]);
+
+  roundRow = null;
+  const missingRound = await request("GET", "/api/events/12/slots?roundId=missing", {
+    token: tokenFor(21, "candidate"),
+  });
+  assert.equal(missingRound.status, 404);
+});
+
+test("M4: GET /api/events/:id/slots excludes the candidate's own confirmed bookings", async () => {
+  candidateBookingRows = [
+    {
+      start_time: "2027-02-01T10:00:00.000Z",
+      end_time: "2027-02-01T11:00:00.000Z",
+    },
+  ];
+  const response = await request("GET", "/api/events/12/slots", {
+    token: tokenFor(21, "candidate"),
+  });
+  const result = await response.json();
+  assert.equal(response.status, 200);
+  assert.deepEqual(result.slots, [
+    {
+      availabilityId: "55",
+      startTime: "2027-02-01T09:00:00.000Z",
+      endTime: "2027-02-01T10:00:00.000Z",
+    },
+    {
+      availabilityId: "55",
+      startTime: "2027-02-01T11:00:00.000Z",
+      endTime: "2027-02-01T12:00:00.000Z",
+    },
   ]);
 });
 

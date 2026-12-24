@@ -27,6 +27,7 @@ const {
   deleteOwnFutureEventAvailability,
   getEventSlots,
 } = require("../controllers/candidateAvailabilityController");
+const { listEventBookings } = require("../controllers/bookingController");
 
 const router = express.Router();
 
@@ -69,6 +70,11 @@ router.get(
   "/:id/slots",
   authorizeRoles("candidate"),
   getEventSlots
+);
+router.get(
+  "/:id/bookings",
+  authorizeRoles("coordinator"),
+  listEventBookings
 );
 router.get("/:id", getEventById);
 router.post("/", authorizeRoles("coordinator"), createEvent);

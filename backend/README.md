@@ -38,3 +38,4 @@ Apply SQL files in order on a fresh database:
 2. `001_user_profiles_and_interviewer_availability.sql`
 3. `002_interview_bookings_and_holds.sql`
 4. `003_event_scheduling.sql`
+5. `004_interval_bookings_and_event_links.sql` *(Phase 2: interval bookings, GiST overlap exclusion, cancellation, event/round links)*

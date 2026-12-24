@@ -318,3 +318,27 @@ test("confirmed bookings are removed from candidate and interviewer availability
     capturedSolverRequest.candidates[0].availabilityIntervals
   );
 });
+
+test("scheduling query subtracts exact confirmed booking intervals rather than whole availability windows", async () => {
+  const seenSql = [];
+  const prevQuery = pool.query;
+  pool.query = async (sql, values) => {
+    seenSql.push(sql.replace(/\s+/g, " ").trim());
+    return prevQuery(sql, values);
+  };
+  try {
+    mockSolver(validSolverResponse());
+    const response = await request("POST", "/api/schedules/generate", {
+      token: tokenFor(1, "coordinator"),
+      body: { eventId: "5" },
+    });
+    assert.equal(response.status, 200);
+    const conflictSql = seenSql.find((s) => s.includes("FROM interview_bookings b"));
+    assert.ok(conflictSql);
+    assert.match(conflictSql, /b\.interviewer_id, b\.start_time, b\.end_time/);
+    assert.match(conflictSql, /b\.status = 'confirmed'/);
+    assert.match(conflictSql, /h\.interviewer_id, h\.start_time, h\.end_time/);
+  } finally {
+    pool.query = prevQuery;
+  }
+});

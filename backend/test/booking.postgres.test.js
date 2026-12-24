@@ -1,17 +1,21 @@
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const http = require("node:http");
+const path = require("node:path");
 const { after, before, test } = require("node:test");
 const express = require("express");
 const jwt = require("jsonwebtoken");
-const pool = require("../src/config/db");
-const availabilityRoutes = require("../src/routes/availabilityRoutes");
-const bookingRoutes = require("../src/routes/bookingRoutes");
+require("dotenv").config({ path: path.resolve(__dirname, "..", ".env") });
+const { assertSafeLocalPgIntegration } = require("./helpers/pgTestGuard");
 
+const guard = assertSafeLocalPgIntegration(process.env);
 const enabled =
-  process.env.TRIALKEEPER_PG_INTEGRATION === "1" &&
+  guard.enabled &&
   typeof process.env.JWT_SECRET === "string" &&
   process.env.JWT_SECRET.length > 0;
+const pool = enabled ? require("../src/config/db") : null;
+const availabilityRoutes = enabled ? require("../src/routes/availabilityRoutes") : null;
+const bookingRoutes = enabled ? require("../src/routes/bookingRoutes") : null;
 let server;
 let baseUrl;
 const userIds = [];
@@ -315,4 +319,161 @@ test("PostgreSQL booking hold expiry, locking, uniqueness, and deletion integrat
     [ownershipSlotId, interviewerId]
   );
   assert.equal(ownerStillHasSlot.rowCount, 1);
+});
+
+test("PostgreSQL Phase 2 interval bookings, candidate overlap, trigger containment, and cancellation", {
+  skip: !enabled
+    ? "Set TRIALKEEPER_PG_INTEGRATION=1 targeting loopback trialkeeper_local and configure JWT_SECRET."
+    : false,
+}, async (t) => {
+  const colCheck = await pool.query(
+    `SELECT count(*)::int AS count
+     FROM information_schema.columns
+     WHERE table_schema = 'public'
+       AND table_name = 'interview_bookings'
+       AND column_name IN ('interviewer_id', 'start_time', 'end_time', 'status', 'event_id', 'round_id')`
+  );
+  if (colCheck.rows[0].count !== 6) {
+    t.skip("Apply 004_interval_bookings_and_event_links.sql before running this integration test.");
+    return;
+  }
+
+  const intOne = await createTestUser("interviewer", "p2-int-1");
+  const intTwo = await createTestUser("interviewer", "p2-int-2");
+  const candOne = await createTestUser("candidate", "p2-cand-1");
+  const candTwo = await createTestUser("candidate", "p2-cand-2");
+  const candThree = await createTestUser("candidate", "p2-cand-3");
+
+  const startIso = new Date(Date.now() + 72 * 60 * 60 * 1000);
+  startIso.setUTCMinutes(0, 0, 0);
+  const wStart = startIso.toISOString();
+  const wMid = new Date(startIso.getTime() + 60 * 60 * 1000).toISOString();
+  const wEnd = new Date(startIso.getTime() + 120 * 60 * 1000).toISOString();
+  const wOverlapStart = new Date(startIso.getTime() + 30 * 60 * 1000).toISOString();
+  const wOverlapEnd = new Date(startIso.getTime() + 90 * 60 * 1000).toISOString();
+
+  const w1 = (
+    await pool.query(
+      `INSERT INTO interviewer_availability (interviewer_id, start_time, end_time)
+       VALUES ($1, $2, $3) RETURNING id`,
+      [intOne, wStart, wEnd]
+    )
+  ).rows[0].id;
+  availabilityIds.push(w1);
+
+  const w2 = (
+    await pool.query(
+      `INSERT INTO interviewer_availability (interviewer_id, start_time, end_time)
+       VALUES ($1, $2, $3) RETURNING id`,
+      [intTwo, wStart, wEnd]
+    )
+  ).rows[0].id;
+  availabilityIds.push(w2);
+
+  // Concurrent disjoint sub-holds in one 2-hour window both succeed
+  const [h1, h2] = await Promise.all([
+    request("POST", "/api/bookings/holds", {
+      token: tokenFor(candOne, "candidate"),
+      body: { availabilityId: String(w1), startTime: wStart, endTime: wMid },
+    }),
+    request("POST", "/api/bookings/holds", {
+      token: tokenFor(candTwo, "candidate"),
+      body: { availabilityId: String(w1), startTime: wMid, endTime: wEnd },
+    }),
+  ]);
+  assert.deepEqual([h1.status, h2.status].sort(), [201, 201]);
+
+  // Concurrent overlapping hold on the same interviewer rejected with 409
+  const intOverlap = await request("POST", "/api/bookings/holds", {
+    token: tokenFor(candThree, "candidate"),
+    body: { availabilityId: String(w1), startTime: wOverlapStart, endTime: wOverlapEnd },
+  });
+  assert.equal(intOverlap.status, 409);
+
+  // Concurrent confirmation of both disjoint sub-bookings succeeds
+  const [c1, c2] = await Promise.all([
+    request("POST", "/api/bookings/confirm", {
+      token: tokenFor(candOne, "candidate"),
+      body: { holdId: (await h1.json()).hold.id },
+    }),
+    request("POST", "/api/bookings/confirm", {
+      token: tokenFor(candTwo, "candidate"),
+      body: { holdId: (await h2.json()).hold.id },
+    }),
+  ]);
+  assert.deepEqual([c1.status, c2.status].sort(), [201, 201]);
+  const b1Id = (await c1.json()).booking.id;
+
+  // True concurrent overlapping holds for the same candidate across two different interviewers
+  const [candRace1, candRace2] = await Promise.all([
+    request("POST", "/api/bookings/holds", {
+      token: tokenFor(candThree, "candidate"),
+      body: { availabilityId: String(w2), startTime: wStart, endTime: wMid },
+    }),
+    request("POST", "/api/bookings/holds", {
+      token: tokenFor(candThree, "candidate"),
+      body: { availabilityId: String(w2), startTime: wOverlapStart, endTime: wOverlapEnd },
+    }),
+  ]);
+  assert.deepEqual([candRace1.status, candRace2.status].sort(), [201, 409]);
+
+  // Same candidate overlapping across different interviewer against confirmed booking rejected
+  const overlapCand = await request("POST", "/api/bookings/holds", {
+    token: tokenFor(candOne, "candidate"),
+    body: { availabilityId: String(w2), startTime: wStart, endTime: wMid },
+  });
+  assert.equal(overlapCand.status, 409);
+
+  // Concurrent overlapping holds for the same interviewer by two candidates across one free slot
+  const w3Start = new Date(startIso.getTime() + 180 * 60 * 1000).toISOString();
+  const w3End = new Date(startIso.getTime() + 240 * 60 * 1000).toISOString();
+  const w3 = (
+    await pool.query(
+      `INSERT INTO interviewer_availability (interviewer_id, start_time, end_time)
+       VALUES ($1, $2, $3) RETURNING id`,
+      [intOne, w3Start, w3End]
+    )
+  ).rows[0].id;
+  availabilityIds.push(w3);
+
+  const [intRace1, intRace2] = await Promise.all([
+    request("POST", "/api/bookings/holds", {
+      token: tokenFor(candOne, "candidate"),
+      body: { availabilityId: String(w3), startTime: w3Start, endTime: w3End },
+    }),
+    request("POST", "/api/bookings/holds", {
+      token: tokenFor(candTwo, "candidate"),
+      body: { availabilityId: String(w3), startTime: w3Start, endTime: w3End },
+    }),
+  ]);
+  assert.deepEqual([intRace1.status, intRace2.status].sort(), [201, 409]);
+
+  // Trigger rejects out-of-window interval directly at DB level
+  await assert.rejects(
+    pool.query(
+      `INSERT INTO interview_bookings
+         (availability_id, interviewer_id, candidate_id, start_time, end_time, status)
+       VALUES ($1, $2, $3, $4, $5, 'confirmed')`,
+      [
+        w2,
+        intTwo,
+        candOne,
+        new Date(startIso.getTime() - 30 * 60 * 1000).toISOString(),
+        wMid,
+      ]
+    ),
+    (error) => error.code === "23514"
+  );
+
+  // Cancel (status-only UPDATE must succeed with narrowed trigger) and reuse slot
+  const cancel = await request("DELETE", `/api/bookings/${b1Id}`, {
+    token: tokenFor(candOne, "candidate"),
+  });
+  assert.equal(cancel.status, 200);
+
+  const reuse = await request("POST", "/api/bookings/holds", {
+    token: tokenFor(candOne, "candidate"),
+    body: { availabilityId: String(w1), startTime: wStart, endTime: wMid },
+  });
+  assert.equal(reuse.status, 201);
 });

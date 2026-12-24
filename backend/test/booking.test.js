@@ -6,31 +6,35 @@ const jwt = require("jsonwebtoken");
 const pool = require("../src/config/db");
 const availabilityRoutes = require("../src/routes/availabilityRoutes");
 const bookingRoutes = require("../src/routes/bookingRoutes");
+const eventRoutes = require("../src/routes/eventRoutes");
+const {
+  CANDIDATE_LOCK_NAMESPACE,
+  INTERVIEWER_LOCK_NAMESPACE,
+} = require("../src/controllers/bookingController");
 
 const previousJwtSecret = process.env.JWT_SECRET;
 const originalConnect = pool.connect;
-const testJwtSecret = "booking-tests-only-secret";
+const originalQuery = pool.query;
+const testJwtSecret = "booking-phase2-tests-only-secret";
 let server;
 let baseUrl;
 let state;
-let lockTail;
-let expireHoldOnBookingInsert;
+let advisoryChain;
+let lockEvents;
 let failHoldDelete;
+let expireHoldOnBookingInsert;
 
 const tokenFor = (userId, role) =>
   jwt.sign({ userId, role }, testJwtSecret, { expiresIn: "5m" });
 
-const request = async (method, route, { token, body } = {}) => {
+const request = (method, route, { token, body } = {}) => {
   const headers = {};
-
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
-
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
   }
-
   return fetch(`${baseUrl}${route}`, {
     method,
     headers,
@@ -38,227 +42,400 @@ const request = async (method, route, { token, body } = {}) => {
   });
 };
 
-const slotBody = (availabilityId) => ({ availabilityId });
+const isoPlusHours = (hours) => {
+  const date = new Date(Date.now() + hours * 60 * 60 * 1000);
+  date.setUTCMinutes(0, 0, 0);
+  return date.toISOString();
+};
+
+const overlaps = (aStart, aEnd, bStart, bEnd) =>
+  Date.parse(aStart) < Date.parse(bEnd) && Date.parse(aEnd) > Date.parse(bStart);
 
 const createFakeClient = () => {
-  let releaseSlotLock;
-  let released = false;
+  let heldLocks = [];
   let undoActions = [];
+  let released = false;
+
+  const acquireMutex = async (key) => {
+    const prev = advisoryChain.get(key) || Promise.resolve();
+    let release;
+    const next = new Promise((resolve) => {
+      release = resolve;
+    });
+    advisoryChain.set(key, next);
+    await prev;
+    heldLocks.push(release);
+  };
+
+  const releaseAllLocks = () => {
+    for (const release of heldLocks.reverse()) {
+      release();
+    }
+    heldLocks = [];
+  };
 
   return {
     async query(sql, params = []) {
-      const normalized = sql.replace(/\s+/g, " ").trim();
+      const n = sql.replace(/\s+/g, " ").trim();
 
-      if (normalized === "BEGIN") {
+      if (n === "BEGIN") {
         undoActions = [];
         return { rows: [], rowCount: 0 };
       }
-
-      if (normalized === "COMMIT") {
+      if (n === "COMMIT") {
         undoActions = [];
-        if (releaseSlotLock) {
-          releaseSlotLock();
-          releaseSlotLock = undefined;
-        }
+        releaseAllLocks();
         return { rows: [], rowCount: 0 };
       }
-
-      if (normalized === "ROLLBACK") {
+      if (n === "ROLLBACK") {
         for (const undo of undoActions.reverse()) {
           undo();
         }
         undoActions = [];
-        if (releaseSlotLock) {
-          releaseSlotLock();
-          releaseSlotLock = undefined;
+        releaseAllLocks();
+        return { rows: [], rowCount: 0 };
+      }
+
+      if (n.includes("pg_advisory_xact_lock")) {
+        const [ns, id] = params;
+        lockEvents.push({ ns, id: String(id) });
+        await acquireMutex(`${ns}:${id}`);
+        return { rows: [], rowCount: 0 };
+      }
+
+      if (n.startsWith("SELECT id, interviewer_id FROM interviewer_availability") && !n.includes("FOR UPDATE")) {
+        const slot = state.slots.get(String(params[0]));
+        return {
+          rows: slot ? [{ id: slot.id, interviewer_id: slot.interviewerId }] : [],
+        };
+      }
+
+      if (n.includes("FROM interviewer_availability") && n.includes("FOR UPDATE")) {
+        const [id, ownerId] = params;
+        await acquireMutex(`avail:${id}`);
+        const slot = state.slots.get(String(id));
+        if (!slot) {
+          return { rows: [] };
+        }
+        if (n.includes("interviewer_id = $2") && String(slot.interviewerId) !== String(ownerId)) {
+          return { rows: [] };
+        }
+        if (n.includes("start_time > clock_timestamp()") && Date.parse(slot.startTime) <= Date.now()) {
+          return { rows: [] };
+        }
+        return {
+          rows: [
+            {
+              id: slot.id,
+              interviewer_id: slot.interviewerId,
+              start_time: slot.startTime,
+              end_time: slot.endTime,
+              db_now: new Date().toISOString(),
+            },
+          ],
+        };
+      }
+
+      if (n.startsWith("SELECT e.id FROM events e JOIN event_candidates ec")) {
+        const key = `${params[0]}:${params[1]}`;
+        const ok = state.enrollments.has(key) && state.events.get(String(params[0]))?.isActive;
+        return { rows: ok ? [{ id: String(params[0]) }] : [] };
+      }
+
+      if (n.startsWith("SELECT duration_minutes FROM event_rounds")) {
+        const round = state.rounds.get(`${params[0]}:${params[1]}`);
+        return { rows: round ? [{ duration_minutes: round.durationMinutes }] : [] };
+      }
+
+      if (n.startsWith("DELETE FROM availability_holds WHERE expires_at <= clock_timestamp()")) {
+        const [intId, candId, s, e] = params;
+        for (const [hid, hold] of [...state.holds.entries()]) {
+          if (
+            Date.parse(hold.expiresAt) <= Date.now() &&
+            (String(hold.interviewerId) === String(intId) ||
+              String(hold.candidateId) === String(candId)) &&
+            overlaps(hold.startTime, hold.endTime, s, e)
+          ) {
+            state.holds.delete(hid);
+            undoActions.push(() => state.holds.set(hid, hold));
+          }
         }
         return { rows: [], rowCount: 0 };
       }
 
-      if (normalized.includes("FROM interviewer_availability") && normalized.includes("FOR UPDATE")) {
-        const previousLock = lockTail;
-        let releaseLock;
-        lockTail = new Promise((resolve) => {
-          releaseLock = resolve;
-        });
-        await previousLock;
-        releaseSlotLock = releaseLock;
-
-        const [id, userId] = params;
-        const slot = state.slots.get(String(id));
-        if (!slot || (normalized.includes("interviewer_id = $2") && String(slot.interviewerId) !== String(userId))) {
-          return { rows: [], rowCount: 0 };
-        }
-        return {
-          rows: [{
-            id: String(id),
-            is_future: Date.parse(slot.startTime) > Date.now(),
-          }],
-          rowCount: 1,
-        };
-      }
-
-      if (normalized.includes("FROM interview_bookings")) {
-        const booking = state.bookings.get(String(params[0]));
-        return {
-          rows: booking ? [{ id: booking.id, availability_id: String(params[0]) }] : [],
-          rowCount: booking ? 1 : 0,
-        };
-      }
-
-      if (normalized.startsWith("DELETE FROM availability_holds") && normalized.includes("expires_at <= clock_timestamp()")) {
-        const hold = state.holds.get(String(params[0]));
+      if (n.startsWith("DELETE FROM availability_holds WHERE id = $1 AND expires_at <= clock_timestamp()")) {
+        const hid = String(params[0]);
+        const hold = state.holds.get(hid);
         if (hold && Date.parse(hold.expiresAt) <= Date.now()) {
-          state.holds.delete(String(params[0]));
-          undoActions.push(() => state.holds.set(String(params[0]), hold));
+          state.holds.delete(hid);
+          undoActions.push(() => state.holds.set(hid, hold));
           return { rows: [], rowCount: 1 };
         }
         return { rows: [], rowCount: 0 };
       }
 
-      if (normalized.includes("FROM availability_holds") && normalized.includes("FOR UPDATE")) {
+      if (n.startsWith("SELECT id, availability_id, interviewer_id, start_time, end_time FROM availability_holds WHERE id = $1")) {
         const hold = state.holds.get(String(params[0]));
         return {
           rows: hold
-            ? [{
-                candidate_id: hold.candidateId,
-                expires_at: hold.expiresAt,
-                is_active: Date.parse(hold.expiresAt) > Date.now(),
-              }]
+            ? [
+                {
+                  id: hold.id,
+                  availability_id: hold.availabilityId,
+                  interviewer_id: hold.interviewerId,
+                  start_time: hold.startTime,
+                  end_time: hold.endTime,
+                },
+              ]
             : [],
-          rowCount: hold ? 1 : 0,
         };
       }
 
-      if (normalized.startsWith("SELECT") && normalized.includes("FROM availability_holds") && normalized.includes("expires_at > clock_timestamp()")) {
-        const hold = state.holds.get(String(params[0]));
-        return {
-          rows: hold && Date.parse(hold.expiresAt) > Date.now()
-            ? [{ availability_id: String(params[0]) }]
-            : [],
-          rowCount: hold && Date.parse(hold.expiresAt) > Date.now() ? 1 : 0,
-        };
-      }
-
-      if (normalized.includes("INSERT INTO availability_holds")) {
-        const [availabilityId, candidateId] = params;
-        if (state.holds.has(String(availabilityId))) {
-          const error = new Error("duplicate hold");
-          error.code = "23505";
-          throw error;
-        }
-        const createdAt = new Date();
-        const hold = {
-          availability_id: String(availabilityId),
-          candidate_id: String(candidateId),
-          created_at: createdAt,
-          expires_at: new Date(createdAt.getTime() + 5 * 60 * 1000),
-        };
-        state.holds.set(String(availabilityId), {
-          candidateId: String(candidateId),
-          createdAt: hold.created_at.toISOString(),
-          expiresAt: hold.expires_at.toISOString(),
-        });
-        undoActions.push(() => state.holds.delete(String(availabilityId)));
-        return { rows: [hold], rowCount: 1 };
-      }
-
-      if (normalized.startsWith("INSERT INTO interview_bookings")) {
-        if (expireHoldOnBookingInsert) {
-          expireHoldOnBookingInsert = false;
+      if (n.includes("FROM availability_holds") && n.includes("FOR UPDATE")) {
+        const rows = [];
+        if (n.includes("WHERE id = $1")) {
           const hold = state.holds.get(String(params[0]));
-          if (hold) {
-            hold.expiresAt = new Date(Date.now()).toISOString();
+          if (hold) rows.push(hold);
+        } else if (n.includes("start_time = $2::timestamptz")) {
+          for (const hold of state.holds.values()) {
+            if (
+              String(hold.availabilityId) === String(params[0]) &&
+              Date.parse(hold.startTime) === Date.parse(params[1]) &&
+              Date.parse(hold.endTime) === Date.parse(params[2])
+            ) {
+              rows.push(hold);
+            }
           }
-          return { rows: [], rowCount: 0 };
+        } else if (n.includes("expires_at > clock_timestamp() AND (interviewer_id = $1")) {
+          const [intId, candId, s, e] = params;
+          for (const hold of state.holds.values()) {
+            if (
+              Date.parse(hold.expiresAt) > Date.now() &&
+              (String(hold.interviewerId) === String(intId) ||
+                String(hold.candidateId) === String(candId)) &&
+              overlaps(hold.startTime, hold.endTime, s, e)
+            ) {
+              rows.push(hold);
+            }
+          }
+        } else {
+          for (const hold of state.holds.values()) {
+            if (String(hold.availabilityId) === String(params[0])) {
+              rows.push(hold);
+            }
+          }
         }
-
-        const [availabilityId, candidateId] = params;
-        if (
-          normalized.includes("expires_at > clock_timestamp()") &&
-          (!state.holds.has(String(availabilityId)) ||
-            state.holds.get(String(availabilityId)).candidateId !== String(candidateId) ||
-            Date.parse(state.holds.get(String(availabilityId)).expiresAt) <= Date.now())
-        ) {
-          return { rows: [], rowCount: 0 };
-        }
-        if (state.bookings.has(String(availabilityId))) {
-          const error = new Error("duplicate booking");
-          error.code = "23505";
-          throw error;
-        }
-        const booking = {
-          id: String(state.nextBookingId++),
-          availability_id: String(availabilityId),
-          candidate_id: String(candidateId),
-          created_at: new Date(),
+        return {
+          rows: rows.map((h) => ({
+            id: h.id,
+            availability_id: h.availabilityId,
+            interviewer_id: h.interviewerId,
+            candidate_id: h.candidateId,
+            start_time: h.startTime,
+            end_time: h.endTime,
+            event_id: h.eventId,
+            round_id: h.roundId,
+            expires_at: h.expiresAt,
+            created_at: h.createdAt,
+            is_active: Date.parse(h.expiresAt) > Date.now(),
+          })),
         };
-        state.bookings.set(String(availabilityId), booking);
-        undoActions.push(() => state.bookings.delete(String(availabilityId)));
-        return { rows: [booking], rowCount: 1 };
       }
 
-      if (normalized.startsWith("DELETE FROM availability_holds") && normalized.includes("candidate_id = $2")) {
+      if (n.includes("FROM availability_holds") && n.includes("WHERE availability_id = $1")) {
+        const active = [...state.holds.values()].filter(
+          (h) => String(h.availabilityId) === String(params[0]) && Date.parse(h.expiresAt) > Date.now()
+        );
+        return { rows: active.map((h) => ({ availability_id: h.availabilityId })) };
+      }
+
+      if (n.includes("INSERT INTO availability_holds")) {
+        const [availId, intId, candId, s, e, eventId, roundId] = params;
+        const id = String(state.nextHoldId++);
+        const createdAt = new Date().toISOString();
+        const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+        const hold = {
+          id,
+          availabilityId: String(availId),
+          interviewerId: intId,
+          candidateId: candId,
+          startTime: s,
+          endTime: e,
+          eventId: eventId ?? null,
+          roundId: roundId ?? null,
+          createdAt,
+          expiresAt,
+        };
+        state.holds.set(id, hold);
+        undoActions.push(() => state.holds.delete(id));
+        return {
+          rows: [
+            {
+              id,
+              availability_id: hold.availabilityId,
+              interviewer_id: hold.interviewerId,
+              candidate_id: hold.candidateId,
+              start_time: hold.startTime,
+              end_time: hold.endTime,
+              event_id: hold.eventId,
+              round_id: hold.roundId,
+              expires_at: hold.expiresAt,
+              created_at: hold.createdAt,
+            },
+          ],
+        };
+      }
+
+      if (n.startsWith("SELECT id FROM interview_bookings WHERE event_id = $1")) {
+        const found = [...state.bookings.values()].filter(
+          (b) =>
+            b.status === "confirmed" &&
+            String(b.eventId) === String(params[0]) &&
+            String(b.candidateId) === String(params[1]) &&
+            b.roundId === params[2]
+        );
+        return { rows: found.map((b) => ({ id: b.id })) };
+      }
+
+      if (n.startsWith("SELECT id FROM interview_bookings WHERE availability_id = $1 AND status = 'confirmed'")) {
+        const found = [...state.bookings.values()].filter(
+          (b) => b.status === "confirmed" && String(b.availabilityId) === String(params[0])
+        );
+        return { rows: found.map((b) => ({ id: b.id })) };
+      }
+
+      if (n.includes("FROM interview_bookings") && n.includes("tstzrange")) {
+        const [intId, candId, s, e] = params;
+        const found = [...state.bookings.values()].filter(
+          (b) =>
+            b.status === "confirmed" &&
+            (String(b.interviewerId) === String(intId) ||
+              String(b.candidateId) === String(candId)) &&
+            overlaps(b.startTime, b.endTime, s, e)
+        );
+        return {
+          rows: found.map((b) => ({
+            id: b.id,
+            interviewer_id: b.interviewerId,
+            candidate_id: b.candidateId,
+          })),
+        };
+      }
+
+      if (n.startsWith("INSERT INTO interview_bookings")) {
+        const hid = String(params[0]);
+        const candId = params[1];
+        const hold = state.holds.get(hid);
+        if (!hold || String(hold.candidateId) !== String(candId) || Date.parse(hold.expiresAt) <= Date.now()) {
+          return { rows: [] };
+        }
+        if (expireHoldOnBookingInsert) {
+          hold.expiresAt = new Date(Date.now() - 1000).toISOString();
+          return { rows: [] };
+        }
+        const id = String(state.nextBookingId++);
+        const booking = {
+          id,
+          availabilityId: hold.availabilityId,
+          interviewerId: hold.interviewerId,
+          candidateId: candId,
+          startTime: hold.startTime,
+          endTime: hold.endTime,
+          eventId: hold.eventId,
+          roundId: hold.roundId,
+          status: "confirmed",
+          cancelledAt: null,
+          cancelledBy: null,
+          createdAt: new Date().toISOString(),
+        };
+        state.bookings.set(id, booking);
+        undoActions.push(() => state.bookings.delete(id));
+        return {
+          rows: [
+            {
+              id,
+              availability_id: booking.availabilityId,
+              interviewer_id: booking.interviewerId,
+              candidate_id: booking.candidateId,
+              start_time: booking.startTime,
+              end_time: booking.endTime,
+              event_id: booking.eventId,
+              round_id: booking.roundId,
+              status: booking.status,
+              cancelled_at: booking.cancelledAt,
+              created_at: booking.createdAt,
+            },
+          ],
+        };
+      }
+
+      if (n.startsWith("DELETE FROM availability_holds WHERE id = $1 AND candidate_id = $2")) {
         if (failHoldDelete) {
-          failHoldDelete = false;
-          const error = new Error("injected hold delete failure");
-          error.code = "XX000";
-          throw error;
+          throw Object.assign(new Error("delete failed"), { code: "XX000" });
         }
-        const hold = state.holds.get(String(params[0]));
-        if (hold && hold.candidateId === String(params[1])) {
-          state.holds.delete(String(params[0]));
-          undoActions.push(() => state.holds.set(String(params[0]), hold));
-          return { rows: [{ availability_id: String(params[0]) }], rowCount: 1 };
+        const hid = String(params[0]);
+        const hold = state.holds.get(hid);
+        if (hold && String(hold.candidateId) === String(params[1])) {
+          state.holds.delete(hid);
+          undoActions.push(() => state.holds.set(hid, hold));
+          return { rows: [{ id: hid }] };
         }
-        return { rows: [], rowCount: 0 };
+        return { rows: [] };
       }
 
-      if (normalized.startsWith("DELETE FROM interviewer_availability")) {
-        const [id] = params;
-        const slot = state.slots.get(String(id));
-        const hold = state.holds.get(String(id));
-        state.slots.delete(String(id));
-        state.holds.delete(String(id));
-        undoActions.push(() => {
-          if (slot) state.slots.set(String(id), slot);
-          if (hold) state.holds.set(String(id), hold);
-        });
-        return { rows: [{ id: String(id) }], rowCount: 1 };
+      if (n.startsWith("DELETE FROM interviewer_availability")) {
+        const id = String(params[0]);
+        const hasHistory = [...state.bookings.values()].some((b) => String(b.availabilityId) === id);
+        if (hasHistory) {
+          throw Object.assign(new Error("fk violation"), { code: "23503" });
+        }
+        state.slots.delete(id);
+        return { rows: [{ id }] };
       }
 
-      if (normalized === "SELECT id FROM interviewer_availability") {
-        return { rows: [], rowCount: 0 };
+      if (n.includes("FROM interview_bookings b LEFT JOIN events e")) {
+        const booking = state.bookings.get(String(params[0]));
+        if (!booking) return { rows: [] };
+        const event = booking.eventId ? state.events.get(String(booking.eventId)) : null;
+        return {
+          rows: [
+            {
+              id: booking.id,
+              candidate_id: booking.candidateId,
+              interviewer_id: booking.interviewerId,
+              event_id: booking.eventId,
+              status: booking.status,
+              is_future: Date.parse(booking.startTime) > Date.now(),
+              event_coordinator_id: event ? event.coordinatorId : null,
+            },
+          ],
+        };
       }
 
-      throw new Error(`Unexpected SQL in test: ${normalized}`);
+      if (n.startsWith("UPDATE interview_bookings SET status = 'cancelled'")) {
+        const booking = state.bookings.get(String(params[0]));
+        booking.status = "cancelled";
+        booking.cancelledAt = new Date().toISOString();
+        booking.cancelledBy = params[1];
+        return {
+          rows: [
+            {
+              id: booking.id,
+              status: booking.status,
+              cancelled_at: booking.cancelledAt,
+              cancelled_by: booking.cancelledBy,
+            },
+          ],
+        };
+      }
+
+      throw new Error(`Unexpected client query: ${n}`);
     },
     release() {
-      if (!released && releaseSlotLock) {
-        releaseSlotLock();
-        releaseSlotLock = undefined;
-      }
       released = true;
+      releaseAllLocks();
     },
   };
-};
-
-const resetState = () => {
-  const start = new Date(Date.now() + 48 * 60 * 60 * 1000);
-  state = {
-    slots: new Map([
-      ["1", { interviewerId: "interviewer-1", startTime: start.toISOString() }],
-      ["2", { interviewerId: "interviewer-1", startTime: "2020-01-01T00:00:00.000Z" }],
-      ["3", { interviewerId: "interviewer-2", startTime: start.toISOString() }],
-      ["4", { interviewerId: "interviewer-1", startTime: start.toISOString() }],
-    ]),
-    holds: new Map(),
-    bookings: new Map(),
-    nextBookingId: 1,
-  };
-  lockTail = Promise.resolve();
-  expireHoldOnBookingInsert = false;
-  failHoldDelete = false;
 };
 
 before(async () => {
@@ -269,7 +446,7 @@ before(async () => {
   app.use(express.json());
   app.use("/api/availability", availabilityRoutes);
   app.use("/api/bookings", bookingRoutes);
-
+  app.use("/api/events", eventRoutes);
   server = http.createServer(app);
   await new Promise((resolve, reject) => {
     server.once("error", reject);
@@ -278,345 +455,578 @@ before(async () => {
   baseUrl = `http://127.0.0.1:${server.address().port}`;
 });
 
-beforeEach(resetState);
+beforeEach(() => {
+  advisoryChain = new Map();
+  lockEvents = [];
+  failHoldDelete = false;
+  expireHoldOnBookingInsert = false;
+  state = {
+    nextHoldId: 1,
+    nextBookingId: 1,
+    slots: new Map([
+      // 4-hour future window for interviewer 31
+      ["1", { id: "1", interviewerId: 31, startTime: isoPlusHours(48), endTime: isoPlusHours(52) }],
+      // Overlapping 4-hour future window for interviewer 32
+      ["2", { id: "2", interviewerId: 32, startTime: isoPlusHours(48), endTime: isoPlusHours(52) }],
+      // Already-started window ending in the future
+      ["3", { id: "3", interviewerId: 31, startTime: isoPlusHours(-2), endTime: isoPlusHours(4) }],
+      // Completely past window
+      ["4", { id: "4", interviewerId: 31, startTime: isoPlusHours(-5), endTime: isoPlusHours(-3) }],
+    ]),
+    events: new Map([
+      ["10", { id: "10", coordinatorId: 4, isActive: true }],
+    ]),
+    rounds: new Map([
+      ["10:screen", { durationMinutes: 60 }],
+    ]),
+    enrollments: new Set(["10:21", "10:22"]),
+    holds: new Map(),
+    bookings: new Map(),
+  };
+  pool.query = async (sql, params = []) => {
+    const n = sql.replace(/\s+/g, " ").trim();
+    if (n.startsWith("DELETE FROM availability_holds WHERE id = $1 AND candidate_id = $2")) {
+      const hid = String(params[0]);
+      const hold = state.holds.get(hid);
+      if (hold && String(hold.candidateId) === String(params[1]) && Date.parse(hold.expiresAt) > Date.now()) {
+        state.holds.delete(hid);
+        return { rows: [{ id: hid }] };
+      }
+      return { rows: [] };
+    }
+    if (n.startsWith("SELECT id FROM events WHERE id = $1 AND coordinator_id = $2")) {
+      const ev = state.events.get(String(params[0]));
+      return { rows: ev && String(ev.coordinatorId) === String(params[1]) ? [{ id: ev.id }] : [] };
+    }
+    if (n.includes("FROM interview_bookings b WHERE b.candidate_id = $1")) {
+      const rows = [...state.bookings.values()]
+        .filter((b) => String(b.candidateId) === String(params[0]))
+        .filter((b) => (params[1] ? b.status === params[1] : true))
+        .map((b) => ({
+          id: b.id,
+          availability_id: b.availabilityId,
+          interviewer_id: b.interviewerId,
+          start_time: b.startTime,
+          end_time: b.endTime,
+          event_id: b.eventId,
+          round_id: b.roundId,
+          status: b.status,
+          cancelled_at: b.cancelledAt,
+        }));
+      return { rows };
+    }
+    if (n.includes("FROM interview_bookings b JOIN users u ON u.id = b.candidate_id")) {
+      const rows = [...state.bookings.values()]
+        .filter((b) => String(b.interviewerId) === String(params[0]))
+        .map((b) => ({
+          id: b.id,
+          availability_id: b.availabilityId,
+          candidate_id: b.candidateId,
+          candidate_name: "Test Candidate",
+          candidate_email: "cand@example.invalid",
+          start_time: b.startTime,
+          end_time: b.endTime,
+          event_id: b.eventId,
+          round_id: b.roundId,
+          status: b.status,
+          cancelled_at: b.cancelledAt,
+        }));
+      return { rows };
+    }
+    if (n.includes("FROM interview_bookings b JOIN users cu ON cu.id = b.candidate_id")) {
+      const rows = [...state.bookings.values()]
+        .filter((b) => String(b.eventId) === String(params[0]))
+        .map((b) => ({
+          id: b.id,
+          availability_id: b.availabilityId,
+          candidate_id: b.candidateId,
+          candidate_name: "Test Candidate",
+          candidate_email: "cand@example.invalid",
+          interviewer_id: b.interviewerId,
+          interviewer_name: "Test Interviewer",
+          interviewer_email: "int@example.invalid",
+          round_id: b.roundId,
+          start_time: b.startTime,
+          end_time: b.endTime,
+          status: b.status,
+          cancelled_at: b.cancelledAt,
+        }));
+      return { rows };
+    }
+    throw new Error(`Unexpected pool query: ${n}`);
+  };
+});
 
 after(async () => {
   pool.connect = originalConnect;
+  pool.query = originalQuery;
   if (previousJwtSecret === undefined) {
     delete process.env.JWT_SECRET;
   } else {
     process.env.JWT_SECRET = previousJwtSecret;
   }
-  if (server) {
-    await new Promise((resolve, reject) => {
-      server.close((error) => (error ? reject(error) : resolve()));
-    });
-  }
+  await new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
 });
 
-test("booking endpoints require authentication and candidate role", async () => {
-  const noToken = await request("POST", "/api/bookings/holds", {
-    body: slotBody("1"),
-  });
-  assert.equal(noToken.status, 401);
-
-  const interviewer = await request("POST", "/api/bookings/holds", {
-    token: tokenFor("interviewer-1", "interviewer"),
-    body: slotBody("1"),
-  });
-  assert.equal(interviewer.status, 403);
+test("booking routes enforce authentication and RBAC", async () => {
+  assert.equal((await request("POST", "/api/bookings/holds", { body: { availabilityId: "1" } })).status, 401);
+  assert.equal(
+    (await request("POST", "/api/bookings/holds", {
+      token: tokenFor(31, "interviewer"),
+      body: { availabilityId: "1" },
+    })).status,
+    403
+  );
+  assert.equal(
+    (await request("GET", "/api/bookings/interviewer", { token: tokenFor(21, "candidate") })).status,
+    403
+  );
+  assert.equal(
+    (await request("GET", "/api/events/10/bookings", { token: tokenFor(21, "candidate") })).status,
+    403
+  );
 });
 
-test("hold creation uses the JWT candidate ID and expires in five minutes", async () => {
-  const response = await request("POST", "/api/bookings/holds", {
-    token: tokenFor("candidate-1", "candidate"),
-    body: slotBody("1"),
+test("acquires separate candidate and interviewer advisory locks in deterministic order", async () => {
+  const res = await request("POST", "/api/bookings/holds", {
+    token: tokenFor(21, "candidate"),
+    body: { availabilityId: "1" },
   });
-  const payload = await response.json();
-  const hold = state.holds.get("1");
-
-  assert.equal(response.status, 201);
-  assert.equal(hold.candidateId, "candidate-1");
-  assert.equal(Date.parse(hold.expiresAt) - Date.parse(hold.createdAt), 5 * 60 * 1000);
-  assert.equal(payload.hold.availability_id, "1");
+  assert.equal(res.status, 201);
+  assert.deepEqual(lockEvents, [
+    { ns: CANDIDATE_LOCK_NAMESPACE, id: "21" },
+    { ns: INTERVIEWER_LOCK_NAMESPACE, id: "31" },
+  ]);
+  assert.notEqual(CANDIDATE_LOCK_NAMESPACE, INTERVIEWER_LOCK_NAMESPACE);
 });
 
-test("invalid, missing, and past availability requests are rejected", async () => {
-  const token = tokenFor("candidate-1", "candidate");
+test("supports multiple disjoint sub-interval bookings within one availability window", async () => {
+  const cand1 = tokenFor(21, "candidate");
+  const cand2 = tokenFor(22, "candidate");
 
-  for (const body of [{}, { availabilityId: "0" }, { availabilityId: "1", candidateId: "other" }]) {
-    const response = await request("POST", "/api/bookings/holds", { token, body });
-    assert.equal(response.status, 400);
-  }
-
-  const missing = await request("POST", "/api/bookings/holds", {
-    token,
-    body: slotBody("999"),
+  const h1 = await request("POST", "/api/bookings/holds", {
+    token: cand1,
+    body: {
+      availabilityId: "1",
+      startTime: isoPlusHours(48),
+      endTime: isoPlusHours(49),
+    },
   });
-  assert.equal(missing.status, 404);
-
-  const past = await request("POST", "/api/bookings/holds", {
-    token,
-    body: slotBody("2"),
+  assert.equal(h1.status, 201);
+  const c1 = await request("POST", "/api/bookings/confirm", {
+    token: cand1,
+    body: { holdId: (await h1.json()).hold.id },
   });
-  assert.equal(past.status, 409);
+  assert.equal(c1.status, 201);
+
+  // Adjacent [49, 50) inside same window succeeds
+  const h2 = await request("POST", "/api/bookings/holds", {
+    token: cand2,
+    body: {
+      availabilityId: "1",
+      startTime: isoPlusHours(49),
+      endTime: isoPlusHours(50),
+    },
+  });
+  assert.equal(h2.status, 201);
+  const c2 = await request("POST", "/api/bookings/confirm", {
+    token: cand2,
+    body: { holdId: (await h2.json()).hold.id },
+  });
+  assert.equal(c2.status, 201);
+  assert.equal(state.bookings.size, 2);
+
+  // Overlapping [48:30, 49:30) rejected with 409
+  const overlapStart = new Date(Date.parse(isoPlusHours(48)) + 30 * 60 * 1000).toISOString();
+  const overlapEnd = new Date(Date.parse(isoPlusHours(49)) + 30 * 60 * 1000).toISOString();
+  const h3 = await request("POST", "/api/bookings/holds", {
+    token: tokenFor(23, "candidate"),
+    body: { availabilityId: "1", startTime: overlapStart, endTime: overlapEnd },
+  });
+  assert.equal(h3.status, 409);
 });
 
-test("other candidates cannot take an active hold; owner can reuse it", async () => {
-  const firstToken = tokenFor("candidate-1", "candidate");
-  const secondToken = tokenFor("candidate-2", "candidate");
-  const first = await request("POST", "/api/bookings/holds", {
-    token: firstToken,
-    body: slotBody("1"),
-  });
-  assert.equal(first.status, 201);
-
-  const other = await request("POST", "/api/bookings/holds", {
-    token: secondToken,
-    body: slotBody("1"),
-  });
-  assert.equal(other.status, 409);
-
-  const sameOwner = await request("POST", "/api/bookings/holds", {
-    token: firstToken,
-    body: slotBody("1"),
-  });
-  assert.equal(sameOwner.status, 200);
-});
-
-test("expired holds are reclaimed by another candidate using database time semantics", async () => {
-  state.holds.set("1", {
-    candidateId: "candidate-old",
-    createdAt: new Date(Date.now() - 10 * 60 * 1000).toISOString(),
-    expiresAt: new Date(Date.now() - 5 * 60 * 1000).toISOString(),
-  });
-
-  const response = await request("POST", "/api/bookings/holds", {
-    token: tokenFor("candidate-new", "candidate"),
-    body: slotBody("1"),
-  });
-
-  assert.equal(response.status, 201);
-  assert.equal(state.holds.get("1").candidateId, "candidate-new");
-});
-
-test("confirmation requires an active hold owned by the authenticated candidate", async () => {
-  const token = tokenFor("candidate-1", "candidate");
-
-  const noHold = await request("POST", "/api/bookings/confirm", {
-    token,
-    body: slotBody("1"),
-  });
-  assert.equal(noHold.status, 409);
-
-  state.holds.set("1", {
-    candidateId: "candidate-2",
-    createdAt: new Date().toISOString(),
-    expiresAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
-  });
-
-  const otherOwner = await request("POST", "/api/bookings/confirm", {
-    token,
-    body: slotBody("1"),
-  });
-  assert.equal(otherOwner.status, 409);
-
-  state.holds.set("1", {
-    candidateId: "candidate-1",
-    createdAt: new Date(Date.now() - 10 * 60 * 1000).toISOString(),
-    expiresAt: new Date(Date.now() - 5 * 60 * 1000).toISOString(),
-  });
-
-  const expired = await request("POST", "/api/bookings/confirm", {
-    token,
-    body: slotBody("1"),
-  });
-  assert.equal(expired.status, 410);
-  assert.equal(state.holds.has("1"), false);
-});
-
-test("confirmation creates one booking atomically and prevents double booking", async () => {
-  const token = tokenFor("candidate-1", "candidate");
-  state.holds.set("1", {
-    candidateId: "candidate-1",
-    createdAt: new Date().toISOString(),
-    expiresAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
-  });
-
-  const confirmed = await request("POST", "/api/bookings/confirm", {
-    token,
-    body: slotBody("1"),
-  });
-
-  assert.equal(confirmed.status, 201);
-  assert.equal(state.bookings.get("1").candidate_id, "candidate-1");
-  assert.equal(state.holds.has("1"), false);
-
-  const anotherHold = await request("POST", "/api/bookings/holds", {
-    token: tokenFor("candidate-2", "candidate"),
-    body: slotBody("1"),
-  });
-  assert.equal(anotherHold.status, 409);
-
-  const secondConfirmation = await request("POST", "/api/bookings/confirm", {
-    token: tokenFor("candidate-2", "candidate"),
-    body: slotBody("1"),
-  });
-  assert.equal(secondConfirmation.status, 409);
-});
-
-test("hold expiring at the confirmation boundary cannot be confirmed", async () => {
-  state.holds.set("1", {
-    candidateId: "candidate-1",
-    createdAt: new Date().toISOString(),
-    expiresAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
-  });
-  expireHoldOnBookingInsert = true;
-
-  const response = await request("POST", "/api/bookings/confirm", {
-    token: tokenFor("candidate-1", "candidate"),
-    body: slotBody("1"),
-  });
-
-  assert.equal(response.status, 410);
-  assert.equal(state.bookings.has("1"), false);
-  assert.equal(state.holds.has("1"), false);
-});
-
-test("concurrent confirmation requests create at most one booking", async () => {
-  state.holds.set("1", {
-    candidateId: "candidate-1",
-    createdAt: new Date().toISOString(),
-    expiresAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
-  });
-
-  const token = tokenFor("candidate-1", "candidate");
+test("prevents candidate overlapping holds across different interviewers concurrently", async () => {
+  const cand = tokenFor(21, "candidate");
   const [first, second] = await Promise.all([
-    request("POST", "/api/bookings/confirm", {
-      token,
-      body: slotBody("1"),
+    request("POST", "/api/bookings/holds", {
+      token: cand,
+      body: { availabilityId: "1", startTime: isoPlusHours(48), endTime: isoPlusHours(49) },
     }),
-    request("POST", "/api/bookings/confirm", {
-      token,
-      body: slotBody("1"),
+    request("POST", "/api/bookings/holds", {
+      token: cand,
+      body: { availabilityId: "2", startTime: isoPlusHours(48), endTime: isoPlusHours(49) },
     }),
   ]);
-
   assert.deepEqual([first.status, second.status].sort(), [201, 409]);
-  assert.equal(state.bookings.size, 1);
-  assert.equal(state.holds.has("1"), false);
-});
-
-test("confirmation rolls back booking insertion if hold deletion fails", async () => {
-  state.holds.set("1", {
-    candidateId: "candidate-1",
-    createdAt: new Date().toISOString(),
-    expiresAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
-  });
-  failHoldDelete = true;
-
-  const response = await request("POST", "/api/bookings/confirm", {
-    token: tokenFor("candidate-1", "candidate"),
-    body: slotBody("1"),
-  });
-
-  assert.equal(response.status, 500);
-  assert.equal(state.bookings.has("1"), false);
-  assert.equal(state.holds.get("1").candidateId, "candidate-1");
-});
-
-test("concurrent hold attempts for one slot allow only one candidate", async () => {
-  const [first, second] = await Promise.all([
-    request("POST", "/api/bookings/holds", {
-      token: tokenFor("candidate-1", "candidate"),
-      body: slotBody("4"),
-    }),
-    request("POST", "/api/bookings/holds", {
-      token: tokenFor("candidate-2", "candidate"),
-      body: slotBody("4"),
-    }),
-  ]);
-  const statuses = [first.status, second.status].sort();
-
-  assert.deepEqual(statuses, [201, 409]);
   assert.equal(state.holds.size, 1);
 });
 
-test("availability cannot be deleted while actively held or booked", async () => {
-  const interviewerToken = tokenFor("interviewer-1", "interviewer");
+test("allows future sub-interval inside an already-started window and rejects past interval", async () => {
+  const cand = tokenFor(21, "candidate");
+  const futureSub = await request("POST", "/api/bookings/holds", {
+    token: cand,
+    body: { availabilityId: "3", startTime: isoPlusHours(2), endTime: isoPlusHours(3) },
+  });
+  assert.equal(futureSub.status, 201);
 
-  state.holds.set("1", {
-    candidateId: "candidate-1",
-    createdAt: new Date().toISOString(),
-    expiresAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
+  const pastSub = await request("POST", "/api/bookings/holds", {
+    token: cand,
+    body: { availabilityId: "3", startTime: isoPlusHours(-1), endTime: isoPlusHours(1) },
   });
-  const activeHoldResponse = await request("DELETE", "/api/availability/1", {
-    token: interviewerToken,
-  });
-  assert.equal(activeHoldResponse.status, 409);
+  assert.equal(pastSub.status, 409);
 
-  state.holds.delete("1");
-  state.bookings.set("1", { id: "1", candidate_id: "candidate-1" });
-  const bookedResponse = await request("DELETE", "/api/availability/1", {
-    token: interviewerToken,
+  const outOfWindow = await request("POST", "/api/bookings/holds", {
+    token: cand,
+    body: { availabilityId: "1", startTime: isoPlusHours(51), endTime: isoPlusHours(53) },
   });
-  assert.equal(bookedResponse.status, 409);
-
-  const freeResponse = await request("DELETE", "/api/availability/4", {
-    token: interviewerToken,
-  });
-  assert.equal(freeResponse.status, 200);
-  assert.equal(state.slots.has("4"), false);
+  assert.equal(outOfWindow.status, 400);
 });
 
-test("expired holds do not block deletion; another interviewer cannot delete the slot", async () => {
-  const interviewerToken = tokenFor("interviewer-1", "interviewer");
-  state.holds.set("1", {
-    candidateId: "candidate-1",
+test("validates event/round linkage, duration match, and duplicate confirmed rounds", async () => {
+  const cand = tokenFor(21, "candidate");
+
+  const mismatch = await request("POST", "/api/bookings/holds", {
+    token: cand,
+    body: {
+      availabilityId: "1",
+      startTime: isoPlusHours(48),
+      endTime: isoPlusHours(50),
+      eventId: "10",
+      roundId: "screen",
+    },
+  });
+  assert.equal(mismatch.status, 400);
+
+  const roundWithoutEvent = await request("POST", "/api/bookings/holds", {
+    token: cand,
+    body: { availabilityId: "1", roundId: "screen" },
+  });
+  assert.equal(roundWithoutEvent.status, 400);
+
+  const unenrolled = await request("POST", "/api/bookings/holds", {
+    token: tokenFor(99, "candidate"),
+    body: {
+      availabilityId: "1",
+      startTime: isoPlusHours(48),
+      endTime: isoPlusHours(49),
+      eventId: "10",
+      roundId: "screen",
+    },
+  });
+  assert.equal(unenrolled.status, 404);
+
+  const valid = await request("POST", "/api/bookings/holds", {
+    token: cand,
+    body: {
+      availabilityId: "1",
+      startTime: isoPlusHours(48),
+      endTime: isoPlusHours(49),
+      eventId: "10",
+      roundId: "screen",
+    },
+  });
+  assert.equal(valid.status, 201);
+  const confirmed = await request("POST", "/api/bookings/confirm", {
+    token: cand,
+    body: { holdId: (await valid.json()).hold.id },
+  });
+  assert.equal(confirmed.status, 201);
+
+  const duplicateRound = await request("POST", "/api/bookings/holds", {
+    token: cand,
+    body: {
+      availabilityId: "2",
+      startTime: isoPlusHours(50),
+      endTime: isoPlusHours(51),
+      eventId: "10",
+      roundId: "screen",
+    },
+  });
+  assert.equal(duplicateRound.status, 409);
+});
+
+test("hold release, expiry, backward-compatible confirm, and rollback on delete failure", async () => {
+  const cand = tokenFor(21, "candidate");
+  const holdRes = await request("POST", "/api/bookings/holds", {
+    token: cand,
+    body: { availabilityId: "1" },
+  });
+  assert.equal(holdRes.status, 201);
+  const holdId = (await holdRes.json()).hold.id;
+
+  // Idempotent retry returns 200
+  const retry = await request("POST", "/api/bookings/holds", {
+    token: cand,
+    body: { availabilityId: "1" },
+  });
+  assert.equal(retry.status, 200);
+
+  // Other candidate cannot release
+  assert.equal(
+    (await request("DELETE", `/api/bookings/holds/${holdId}`, { token: tokenFor(22, "candidate") })).status,
+    404
+  );
+
+  // Owner releases
+  assert.equal((await request("DELETE", `/api/bookings/holds/${holdId}`, { token: cand })).status, 200);
+  assert.equal(state.holds.size, 0);
+
+  // Rollback if hold deletion fails during confirm
+  const h2 = await request("POST", "/api/bookings/holds", { token: cand, body: { availabilityId: "1" } });
+  assert.equal(h2.status, 201);
+  failHoldDelete = true;
+  const failedConfirm = await request("POST", "/api/bookings/confirm", {
+    token: cand,
+    body: { availabilityId: "1" },
+  });
+  assert.equal(failedConfirm.status, 500);
+  assert.equal(state.bookings.size, 0);
+  failHoldDelete = false;
+
+  // Expired hold returns 410
+  expireHoldOnBookingInsert = true;
+  const expired = await request("POST", "/api/bookings/confirm", {
+    token: cand,
+    body: { availabilityId: "1" },
+  });
+  assert.equal(expired.status, 410);
+});
+
+test("booking cancellation permissions, past booking rejection, and views", async () => {
+  const cand = tokenFor(21, "candidate");
+  const hold = await request("POST", "/api/bookings/holds", {
+    token: cand,
+    body: {
+      availabilityId: "1",
+      startTime: isoPlusHours(48),
+      endTime: isoPlusHours(49),
+      eventId: "10",
+      roundId: "screen",
+    },
+  });
+  const confirm = await request("POST", "/api/bookings/confirm", {
+    token: cand,
+    body: { holdId: (await hold.json()).hold.id },
+  });
+  const bookingId = (await confirm.json()).booking.id;
+
+  // Views
+  const me = await (await request("GET", "/api/bookings/me", { token: cand })).json();
+  assert.equal(me.bookings.length, 1);
+  assert.equal(me.bookings[0].eventId, "10");
+  assert.equal(me.bookings[0].roundId, "screen");
+
+  const intView = await (await request("GET", "/api/bookings/interviewer", { token: tokenFor(31, "interviewer") })).json();
+  assert.equal(intView.bookings.length, 1);
+  assert.equal(intView.bookings[0].candidateEmail, "cand@example.invalid");
+
+  const coordView = await (await request("GET", "/api/events/10/bookings", { token: tokenFor(4, "coordinator") })).json();
+  assert.equal(coordView.bookings.length, 1);
+
+  // Wrong coordinator sees 404
+  assert.equal((await request("GET", "/api/events/10/bookings", { token: tokenFor(99, "coordinator") })).status, 404);
+
+  // Unauthorized cancellations rejected with 403
+  assert.equal((await request("DELETE", `/api/bookings/${bookingId}`, { token: tokenFor(22, "candidate") })).status, 403);
+  assert.equal((await request("DELETE", `/api/bookings/${bookingId}`, { token: tokenFor(32, "interviewer") })).status, 403);
+  assert.equal((await request("DELETE", `/api/bookings/${bookingId}`, { token: tokenFor(99, "coordinator") })).status, 403);
+
+  // Owning coordinator cancels
+  const cancelled = await request("DELETE", `/api/bookings/${bookingId}`, { token: tokenFor(4, "coordinator") });
+  assert.equal(cancelled.status, 200);
+  assert.equal((await cancelled.json()).booking.status, "cancelled");
+
+  // Re-cancel returns 409
+  assert.equal((await request("DELETE", `/api/bookings/${bookingId}`, { token: cand })).status, 409);
+
+  // Past booking cannot be cancelled
+  state.bookings.set("999", {
+    id: "999",
+    availabilityId: "4",
+    interviewerId: 31,
+    candidateId: 21,
+    startTime: isoPlusHours(-4),
+    endTime: isoPlusHours(-3),
+    eventId: "10",
+    roundId: "screen",
+    status: "confirmed",
+    cancelledAt: null,
+  });
+  assert.equal((await request("DELETE", "/api/bookings/999", { token: cand })).status, 409);
+
+  // Cancelled slot can be re-booked by another candidate
+  const rehold = await request("POST", "/api/bookings/holds", {
+    token: tokenFor(22, "candidate"),
+    body: {
+      availabilityId: "1",
+      startTime: isoPlusHours(48),
+      endTime: isoPlusHours(49),
+    },
+  });
+  assert.equal(rehold.status, 201);
+});
+
+test("availability deletion blocks when confirmed booking exists", async () => {
+  const cand = tokenFor(21, "candidate");
+  const h = await request("POST", "/api/bookings/holds", { token: cand, body: { availabilityId: "1" } });
+  await request("POST", "/api/bookings/confirm", { token: cand, body: { holdId: (await h.json()).hold.id } });
+
+  const blocked = await request("DELETE", "/api/availability/1", { token: tokenFor(31, "interviewer") });
+  assert.equal(blocked.status, 409);
+
+  const free = await request("DELETE", "/api/availability/2", { token: tokenFor(32, "interviewer") });
+  assert.equal(free.status, 200);
+});
+
+test("H1: confirmBooking revalidates event active status and enrollment before confirming", async () => {
+  const cand = tokenFor(21, "candidate");
+  const holdRes = await request("POST", "/api/bookings/holds", {
+    token: cand,
+    body: {
+      availabilityId: "1",
+      startTime: isoPlusHours(48),
+      endTime: isoPlusHours(49),
+      eventId: "10",
+      roundId: "screen",
+    },
+  });
+  assert.equal(holdRes.status, 201);
+  const holdId = (await holdRes.json()).hold.id;
+
+  // Candidate unenrolled after hold creation -> confirmation rejected with 409
+  state.enrollments.delete("10:21");
+  const unenrolledConfirm = await request("POST", "/api/bookings/confirm", {
+    token: cand,
+    body: { holdId },
+  });
+  assert.equal(unenrolledConfirm.status, 409);
+  assert.equal(state.bookings.size, 0);
+
+  // Restore enrollment, deactivate event -> still rejected with 409
+  state.enrollments.add("10:21");
+  state.events.get("10").isActive = false;
+  const inactiveConfirm = await request("POST", "/api/bookings/confirm", {
+    token: cand,
+    body: { holdId },
+  });
+  assert.equal(inactiveConfirm.status, 409);
+  assert.equal(state.bookings.size, 0);
+});
+
+test("H3: deleting availability with cancelled booking history returns accurate 409 message", async () => {
+  const cand = tokenFor(21, "candidate");
+  const h = await request("POST", "/api/bookings/holds", { token: cand, body: { availabilityId: "1" } });
+  const c = await request("POST", "/api/bookings/confirm", {
+    token: cand,
+    body: { holdId: (await h.json()).hold.id },
+  });
+  const bookingId = (await c.json()).booking.id;
+  const cancelRes = await request("DELETE", `/api/bookings/${bookingId}`, { token: cand });
+  assert.equal(cancelRes.status, 200);
+
+  const delRes = await request("DELETE", "/api/availability/1", {
+    token: tokenFor(31, "interviewer"),
+  });
+  assert.equal(delRes.status, 409);
+  const delBody = await delRes.json();
+  assert.match(delBody.message, /cancelled bookings/i);
+  assert.equal(delBody.message.includes("confirmed booking"), false);
+});
+
+test("H4: idempotent hold retry rejects mismatched eventId or roundId with 409", async () => {
+  const cand = tokenFor(21, "candidate");
+  const h1 = await request("POST", "/api/bookings/holds", {
+    token: cand,
+    body: {
+      availabilityId: "1",
+      startTime: isoPlusHours(48),
+      endTime: isoPlusHours(49),
+    },
+  });
+  assert.equal(h1.status, 201);
+
+  const mismatch = await request("POST", "/api/bookings/holds", {
+    token: cand,
+    body: {
+      availabilityId: "1",
+      startTime: isoPlusHours(48),
+      endTime: isoPlusHours(49),
+      eventId: "10",
+      roundId: "screen",
+    },
+  });
+  assert.equal(mismatch.status, 409);
+  // Existing hold must remain unlinked
+  assert.equal([...state.holds.values()][0].eventId, null);
+  assert.equal([...state.holds.values()][0].roundId, null);
+});
+
+test("M2: confirmBooking rejects mismatched holdId and availabilityId/times with 400", async () => {
+  const cand = tokenFor(21, "candidate");
+  const h = await request("POST", "/api/bookings/holds", {
+    token: cand,
+    body: {
+      availabilityId: "1",
+      startTime: isoPlusHours(48),
+      endTime: isoPlusHours(49),
+    },
+  });
+  const holdId = (await h.json()).hold.id;
+
+  const wrongAvail = await request("POST", "/api/bookings/confirm", {
+    token: cand,
+    body: { holdId, availabilityId: "2" },
+  });
+  assert.equal(wrongAvail.status, 400);
+
+  const wrongTimes = await request("POST", "/api/bookings/confirm", {
+    token: cand,
+    body: { holdId, startTime: isoPlusHours(49), endTime: isoPlusHours(50) },
+  });
+  assert.equal(wrongTimes.status, 400);
+});
+
+test("M3: stale expired hold alongside active hold on same interval does not cause ambiguous error", async () => {
+  const start = isoPlusHours(48);
+  const end = isoPlusHours(49);
+  state.holds.set("100", {
+    id: "100",
+    availabilityId: "1",
+    interviewerId: 31,
+    candidateId: 21,
+    startTime: start,
+    endTime: end,
+    eventId: null,
+    roundId: null,
     createdAt: new Date(Date.now() - 10 * 60 * 1000).toISOString(),
     expiresAt: new Date(Date.now() - 5 * 60 * 1000).toISOString(),
   });
-
-  const expiredHoldDelete = await request("DELETE", "/api/availability/1", {
-    token: interviewerToken,
+  state.holds.set("101", {
+    id: "101",
+    availabilityId: "1",
+    interviewerId: 31,
+    candidateId: 22,
+    startTime: start,
+    endTime: end,
+    eventId: null,
+    roundId: null,
+    createdAt: new Date().toISOString(),
+    expiresAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
   });
-  assert.equal(expiredHoldDelete.status, 200);
-  assert.equal(state.slots.has("1"), false);
-  assert.equal(state.holds.has("1"), false);
 
-  const otherOwner = await request(
-    "DELETE",
-    "/api/availability/3",
-    { token: interviewerToken }
-  );
-  assert.equal(otherOwner.status, 404);
-  assert.equal(state.slots.has("3"), true);
-});
+  // Candidate 21 sees held by another candidate (NOT "Multiple holds exist")
+  const cand1Confirm = await request("POST", "/api/bookings/confirm", {
+    token: tokenFor(21, "candidate"),
+    body: { availabilityId: "1", startTime: start, endTime: end },
+  });
+  assert.equal(cand1Confirm.status, 409);
+  assert.match((await cand1Confirm.json()).message, /another candidate/i);
 
-test("GET /api/bookings/me returns only the authenticated candidate's bookings", async () => {
-  const originalQuery = pool.query;
-  const recorded = [];
-  pool.query = async (sql, values = []) => {
-    recorded.push({ sql: sql.replace(/\s+/g, " ").trim(), values });
-    return {
-      rows: [
-        {
-          id: "90",
-          availability_id: "1",
-          start_time: "2027-02-01T10:00:00.000Z",
-          end_time: "2027-02-01T11:00:00.000Z",
-        },
-      ],
-    };
-  };
-
-  try {
-    const unauth = await request("GET", "/api/bookings/me");
-    assert.equal(unauth.status, 401);
-
-    const interviewer = await request("GET", "/api/bookings/me", {
-      token: tokenFor("interviewer-1", "interviewer"),
-    });
-    assert.equal(interviewer.status, 403);
-
-    const response = await request("GET", "/api/bookings/me", {
-      token: tokenFor("candidate-1", "candidate"),
-    });
-    const result = await response.json();
-
-    assert.equal(response.status, 200);
-    assert.deepEqual(result.bookings, [
-      {
-        id: "90",
-        availabilityId: "1",
-        startTime: "2027-02-01T10:00:00.000Z",
-        endTime: "2027-02-01T11:00:00.000Z",
-      },
-    ]);
-    assert.equal(recorded.length, 1);
-    assert.match(recorded[0].sql, /WHERE b\.candidate_id = \$1/);
-    assert.deepEqual(recorded[0].values, ["candidate-1"]);
-  } finally {
-    pool.query = originalQuery;
-  }
+  // Candidate 22 cleanly confirms their active hold
+  const cand2Confirm = await request("POST", "/api/bookings/confirm", {
+    token: tokenFor(22, "candidate"),
+    body: { availabilityId: "1", startTime: start, endTime: end },
+  });
+  assert.equal(cand2Confirm.status, 201);
 });
