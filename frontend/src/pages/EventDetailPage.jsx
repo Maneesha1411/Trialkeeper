@@ -171,6 +171,15 @@ export function EventDetailPage() {
   const [confirmDiscardSchedule, setConfirmDiscardSchedule] = useState(false);
   const [confirmPublishSchedule, setConfirmPublishSchedule] = useState(false);
   const [scheduleStale, setScheduleStale] = useState(false);
+  const [roomOptionsByAssignment, setRoomOptionsByAssignment] = useState({});
+  const [updatingRoomByAssignment, setUpdatingRoomByAssignment] = useState({});
+  const roomFetchReqIdRef = useRef({});
+  const tabListRef = useRef(null);
+  const tabRefs = useRef({});
+  const hasPendingRoomUpdates = useMemo(
+    () => Object.values(updatingRoomByAssignment).some(Boolean),
+    [updatingRoomByAssignment]
+  );
   const [mockScenario, setMockScenario] = useState(() => {
     try {
       return (
@@ -187,6 +196,21 @@ export function EventDetailPage() {
       isMountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    const listEl = tabListRef.current;
+    const activeEl = tabRefs.current[activeTab];
+    if (!listEl || !activeEl) return;
+    const elLeft = activeEl.offsetLeft;
+    const elRight = elLeft + activeEl.offsetWidth;
+    const viewLeft = listEl.scrollLeft;
+    const viewRight = viewLeft + listEl.clientWidth;
+    if (elLeft < viewLeft) {
+      listEl.scrollTo({ left: Math.max(0, elLeft - 8) });
+    } else if (elRight > viewRight) {
+      listEl.scrollTo({ left: elRight - listEl.clientWidth + 8 });
+    }
+  }, [activeTab]);
 
   const syncOverviewForm = useCallback((ev) => {
     setEditName(ev.name || "");
@@ -292,6 +316,9 @@ export function EventDetailPage() {
     setConfirmPublishSchedule(false);
     setScheduleStale(false);
     setGeneratingSchedule(false);
+    setRoomOptionsByAssignment({});
+    setUpdatingRoomByAssignment({});
+    roomFetchReqIdRef.current = {};
 
     loadScheduleState();
 
@@ -773,6 +800,9 @@ export function EventDetailPage() {
     setScheduleActionError("");
     setPublishConflicts([]);
     setScheduleStale(false);
+    setRoomOptionsByAssignment({});
+    setUpdatingRoomByAssignment({});
+    roomFetchReqIdRef.current = {};
     setGeneratingSchedule(true);
 
     try {
@@ -784,18 +814,23 @@ export function EventDetailPage() {
       ) {
         return;
       }
-      setScheduleResult(result);
-      try {
-        const historyRes = await api.getEventSchedules(targetEventId);
-        if (
-          isMountedRef.current &&
-          reqId === scheduleRequestIdRef.current &&
-          activeEventIdRef.current === targetEventId
-        ) {
-          setScheduleHistory(historyRes.schedules);
-        }
-      } catch {
-        // Keep generated draft visible even if history refresh fails.
+
+      // POST /api/schedules/generate does not return schedule_assignments.id;
+      // fetch the persisted draft by scheduleId so assignments are immediately editable.
+      const [persistedRes, historyResult] = await Promise.all([
+        api.getScheduleById(result.scheduleId),
+        api.getEventSchedules(targetEventId).catch(() => null),
+      ]);
+      if (
+        !isMountedRef.current ||
+        reqId !== scheduleRequestIdRef.current ||
+        activeEventIdRef.current !== targetEventId
+      ) {
+        return;
+      }
+      setScheduleResult(persistedRes.schedule);
+      if (historyResult && Array.isArray(historyResult.schedules)) {
+        setScheduleHistory(historyResult.schedules);
       }
     } catch (err) {
       if (
@@ -834,6 +869,9 @@ export function EventDetailPage() {
     setScheduleActionError("");
     setScheduleActionSuccess("");
     setPublishConflicts([]);
+    setRoomOptionsByAssignment({});
+    setUpdatingRoomByAssignment({});
+    roomFetchReqIdRef.current = {};
     setScheduleLoading(true);
     try {
       const data = await api.getScheduleById(scheduleId);
@@ -865,8 +903,136 @@ export function EventDetailPage() {
     }
   }
 
+  async function loadAssignmentAvailableRooms(scheduleId, assignmentId) {
+    const key = String(assignmentId);
+    const targetEventId = eventId;
+    const nextFetchId = (roomFetchReqIdRef.current[key] || 0) + 1;
+    roomFetchReqIdRef.current[key] = nextFetchId;
+
+    setRoomOptionsByAssignment((prev) => ({
+      ...prev,
+      [key]: {
+        status: "loading",
+        rooms: prev[key]?.rooms || [],
+        error: "",
+      },
+    }));
+
+    try {
+      const data = await api.getAssignmentAvailableRooms(scheduleId, key);
+      if (
+        !isMountedRef.current ||
+        activeEventIdRef.current !== targetEventId ||
+        roomFetchReqIdRef.current[key] !== nextFetchId
+      ) {
+        return;
+      }
+      setRoomOptionsByAssignment((prev) => ({
+        ...prev,
+        [key]: {
+          status: "loaded",
+          rooms: data.rooms,
+          error: "",
+        },
+      }));
+    } catch (err) {
+      if (
+        !isMountedRef.current ||
+        activeEventIdRef.current !== targetEventId ||
+        roomFetchReqIdRef.current[key] !== nextFetchId
+      ) {
+        return;
+      }
+      setRoomOptionsByAssignment((prev) => ({
+        ...prev,
+        [key]: {
+          status: "error",
+          rooms: prev[key]?.rooms || [],
+          error: err.message || "Could not load available rooms.",
+        },
+      }));
+    }
+  }
+
+  async function handleChangeAssignmentRoom(scheduleId, assignmentId, rawRoomId) {
+    const key = String(assignmentId);
+    if (updatingRoomByAssignment[key] || scheduleActionBusy || generatingSchedule) {
+      return;
+    }
+    const targetEventId = eventId;
+    const nextRoomId = rawRoomId === "" ? null : String(rawRoomId);
+
+    setUpdatingRoomByAssignment((prev) => ({ ...prev, [key]: true }));
+    setScheduleActionError("");
+    setScheduleActionSuccess("");
+    setPublishConflicts([]);
+
+    try {
+      const res = await api.updateAssignmentRoom(scheduleId, key, nextRoomId);
+      if (!isMountedRef.current || activeEventIdRef.current !== targetEventId) {
+        return;
+      }
+      setScheduleResult((prev) => {
+        if (!prev || String(prev.scheduleId) !== String(scheduleId)) {
+          return prev;
+        }
+        return {
+          ...prev,
+          schedule: (prev.schedule || []).map((item) =>
+            String(item.id) === key
+              ? {
+                  ...item,
+                  roomId: res.assignment.roomId,
+                  roomName: res.assignment.roomName,
+                }
+              : item
+          ),
+        };
+      });
+      // Reset cached room options for other assignments so they re-fetch fresh availability.
+      setRoomOptionsByAssignment((prev) =>
+        prev[key] ? { [key]: prev[key] } : {}
+      );
+      setScheduleActionSuccess(res.message || "Assignment room updated.");
+      await loadAssignmentAvailableRooms(scheduleId, key);
+    } catch (err) {
+      if (!isMountedRef.current || activeEventIdRef.current !== targetEventId) {
+        return;
+      }
+      let message = err.message || "Could not update assignment room.";
+      if (err.code === "ROOM_CONFLICT") {
+        message =
+          err.message ||
+          "That room is no longer available for this time slot. Available rooms have been refreshed.";
+        loadAssignmentAvailableRooms(scheduleId, key);
+      } else if (err.code === "ROOM_NOT_FOUND") {
+        message = err.message || "Selected room no longer exists.";
+        loadAssignmentAvailableRooms(scheduleId, key);
+      } else if (err.code === "SCHEDULE_NOT_EDITABLE") {
+        message =
+          err.message || "Only draft schedules can have their rooms updated.";
+      }
+      setScheduleActionError(message);
+    } finally {
+      if (isMountedRef.current && activeEventIdRef.current === targetEventId) {
+        setUpdatingRoomByAssignment((prev) => {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      }
+    }
+  }
+
   async function handleDiscardSchedule() {
-    if (!scheduleResult?.scheduleId || scheduleActionBusy || scheduleLoading) return;
+    if (
+      !scheduleResult?.scheduleId ||
+      scheduleActionBusy ||
+      scheduleLoading ||
+      hasPendingRoomUpdates
+    ) {
+      return;
+    }
     const reqId = ++scheduleRequestIdRef.current;
     const targetEventId = eventId;
     setScheduleActionBusy("discard");
@@ -906,7 +1072,14 @@ export function EventDetailPage() {
   }
 
   async function handlePublishSchedule() {
-    if (!scheduleResult?.scheduleId || scheduleActionBusy || scheduleLoading) return;
+    if (
+      !scheduleResult?.scheduleId ||
+      scheduleActionBusy ||
+      scheduleLoading ||
+      hasPendingRoomUpdates
+    ) {
+      return;
+    }
     const reqId = ++scheduleRequestIdRef.current;
     const targetEventId = eventId;
     const targetId = scheduleResult.scheduleId;
@@ -1027,50 +1200,61 @@ export function EventDetailPage() {
   }
 
   return (
-    <div>
-      <div className="page-header">
-        <div style={{ marginBottom: "var(--space-2)" }}>
-          <Link to="/coordinator/events">&larr; Back to events</Link>
-        </div>
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: "var(--space-3)",
-            flexWrap: "wrap",
-          }}
-        >
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: "var(--space-3)",
-              flexWrap: "wrap",
-            }}
-          >
-            <h1 className="page-title" style={{ margin: 0 }}>
-              {event.name}
-            </h1>
-            <span
-              className={`status-badge ${
-                event.isActive ? "status-badge-active" : "status-badge-inactive"
-              }`}
-            >
-              {event.isActive ? "Active" : "Inactive"}
-            </span>
+    <div className="event-detail-page">
+      <div className="event-hero-card">
+        <Link to="/coordinator/events" className="breadcrumb-link">
+          <span aria-hidden="true">&larr;</span> Back to events
+        </Link>
+
+        <div className="event-hero-top">
+          <div>
+            <div className="event-hero-title-group">
+              <h1 className="event-hero-title">{event.name}</h1>
+              <span
+                className={`status-badge ${
+                  event.isActive ? "status-badge-active" : "status-badge-inactive"
+                }`}
+              >
+                {event.isActive ? "Active" : "Inactive"}
+              </span>
+            </div>
+
+            <div className="event-meta-pills">
+              <span className="meta-pill">
+                {event.startDate} to {event.endDate}
+              </span>
+              <span className="meta-pill">{event.timeZone}</span>
+              <span className="meta-pill">
+                {rounds.length} round{rounds.length === 1 ? "" : "s"}
+              </span>
+              <span className="meta-pill">
+                {candidates.length} candidate{candidates.length === 1 ? "" : "s"}
+              </span>
+            </div>
           </div>
+
           <button
             type="button"
             className="btn btn-secondary"
             onClick={handleCopyBookingLink}
           >
+            <svg
+              width="15"
+              height="15"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+              <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+            </svg>
             {copiedBookingLink ? "Copied!" : "Copy booking link"}
           </button>
         </div>
-        <p className="page-description" style={{ marginTop: "var(--space-1)" }}>
-          {event.startDate} to {event.endDate} &middot; {event.timeZone}
-        </p>
       </div>
 
       <AlertBanner
@@ -1084,37 +1268,78 @@ export function EventDetailPage() {
         onClose={clearActionSuccess}
       />
 
-      <div className="tabs-bar" role="tablist" aria-label="Event sections">
-        {[
-          { key: "overview", label: "Overview" },
-          {
-            key: "working-hours",
-            label: `Working hours (${workingHours.length})`,
-          },
-          { key: "rounds", label: `Rounds (${rounds.length})` },
-          { key: "candidates", label: `Candidates (${candidates.length})` },
-          { key: "bookings", label: "Bookings" },
-          { key: "schedule", label: "Schedule" },
-        ].map((tab) => (
-          <button
-            key={tab.key}
-            type="button"
-            role="tab"
-            aria-selected={activeTab === tab.key}
-            className={`tab-btn${activeTab === tab.key ? " active" : ""}`}
-            onClick={() => {
-              setActiveTab(tab.key);
-              clearActionError();
-              clearActionSuccess();
-            }}
-          >
-            {tab.label}
-          </button>
-        ))}
+      <div
+        ref={tabListRef}
+        className="tabs-bar"
+        role="tablist"
+        aria-label="Event sections"
+      >
+        {(() => {
+          const eventTabs = [
+            { key: "overview", label: "Overview" },
+            {
+              key: "working-hours",
+              label: `Working hours (${workingHours.length})`,
+            },
+            { key: "rounds", label: `Rounds (${rounds.length})` },
+            { key: "candidates", label: `Candidates (${candidates.length})` },
+            { key: "bookings", label: "Bookings" },
+            { key: "schedule", label: "Schedule" },
+          ];
+
+          function handleTabKeyDown(event, index) {
+            let nextIndex = null;
+            if (event.key === "ArrowRight") {
+              nextIndex = (index + 1) % eventTabs.length;
+            } else if (event.key === "ArrowLeft") {
+              nextIndex = (index - 1 + eventTabs.length) % eventTabs.length;
+            } else if (event.key === "Home") {
+              nextIndex = 0;
+            } else if (event.key === "End") {
+              nextIndex = eventTabs.length - 1;
+            }
+            if (nextIndex === null) return;
+            event.preventDefault();
+            const nextKey = eventTabs[nextIndex].key;
+            setActiveTab(nextKey);
+            clearActionError();
+            clearActionSuccess();
+            tabRefs.current[nextKey]?.focus();
+          }
+
+          return eventTabs.map((tab, index) => (
+            <button
+              key={tab.key}
+              id={`event-tab-${tab.key}`}
+              ref={(el) => {
+                tabRefs.current[tab.key] = el;
+              }}
+              type="button"
+              role="tab"
+              aria-selected={activeTab === tab.key}
+              aria-controls={`event-panel-${tab.key}`}
+              tabIndex={activeTab === tab.key ? 0 : -1}
+              className={`tab-btn${activeTab === tab.key ? " active" : ""}`}
+              onKeyDown={(e) => handleTabKeyDown(e, index)}
+              onClick={() => {
+                setActiveTab(tab.key);
+                clearActionError();
+                clearActionSuccess();
+              }}
+            >
+              {tab.label}
+            </button>
+          ));
+        })()}
       </div>
 
       {activeTab === "overview" && (
-        <div>
+        <div
+          id="event-panel-overview"
+          role="tabpanel"
+          aria-labelledby="event-tab-overview"
+          tabIndex={0}
+        >
           <div className="card">
             <h2 className="card-title">Setup checklist</h2>
             <div className="checklist-grid">
@@ -1339,7 +1564,13 @@ export function EventDetailPage() {
       )}
 
       {activeTab === "working-hours" && (
-        <div className="events-grid">
+        <div
+          id="event-panel-working-hours"
+          role="tabpanel"
+          aria-labelledby="event-tab-working-hours"
+          tabIndex={0}
+          className="events-grid"
+        >
           <div className="card">
             <h2 className="card-title">Working hours</h2>
             {sortedWorkingHours.length === 0 ? (
@@ -1448,7 +1679,13 @@ export function EventDetailPage() {
       )}
 
       {activeTab === "rounds" && (
-        <div className="events-grid">
+        <div
+          id="event-panel-rounds"
+          role="tabpanel"
+          aria-labelledby="event-tab-rounds"
+          tabIndex={0}
+          className="events-grid"
+        >
           <div className="card">
             <h2 className="card-title">Interview rounds</h2>
             {sortedRounds.length === 0 ? (
@@ -1652,7 +1889,13 @@ export function EventDetailPage() {
       )}
 
       {activeTab === "candidates" && (
-        <div className="events-grid">
+        <div
+          id="event-panel-candidates"
+          role="tabpanel"
+          aria-labelledby="event-tab-candidates"
+          tabIndex={0}
+          className="events-grid"
+        >
           <div className="card">
             <h2 className="card-title">Enrolled candidates</h2>
             {candidates.length === 0 ? (
@@ -1766,7 +2009,13 @@ export function EventDetailPage() {
       )}
 
       {activeTab === "bookings" && (
-        <div className="card">
+        <div
+          id="event-panel-bookings"
+          role="tabpanel"
+          aria-labelledby="event-tab-bookings"
+          tabIndex={0}
+          className="card"
+        >
           <h2 className="card-title">Event bookings</h2>
           <p className="event-meta" style={{ marginBottom: "var(--space-4)" }}>
             Times are shown in {event.timeZone}.
@@ -1841,17 +2090,41 @@ export function EventDetailPage() {
       )}
 
       {activeTab === "schedule" && (
-        <div>
-          <div className="card">
-            <div className="schedule-summary-bar">
-              <div>
-                <h2 className="card-title" style={{ marginBottom: "var(--space-1)" }}>
-                  Generate schedule
-                </h2>
-                <p className="event-meta">
-                  Timezone: {event.timeZone} &middot; Generating can take up to
-                  30 seconds.
-                </p>
+        <div
+          id="event-panel-schedule"
+          role="tabpanel"
+          aria-labelledby="event-tab-schedule"
+          tabIndex={0}
+        >
+          <div className="schedule-workspace-card">
+            <div className="schedule-workspace-header">
+              <div className="schedule-workspace-title-wrap">
+                <span className="workspace-icon-badge" aria-hidden="true">
+                  <svg
+                    width="20"
+                    height="20"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <rect x="3" y="4" width="18" height="18" rx="2" ry="2" />
+                    <line x1="16" y1="2" x2="16" y2="6" />
+                    <line x1="8" y1="2" x2="8" y2="6" />
+                    <line x1="3" y1="10" x2="21" y2="10" />
+                  </svg>
+                </span>
+                <div>
+                  <h2 className="schedule-workspace-title">
+                    Schedule workspace
+                  </h2>
+                  <p className="schedule-workspace-subtitle">
+                    Generate an optimized draft schedule, review room
+                    assignments, and publish bookings in {event.timeZone}.
+                  </p>
+                </div>
               </div>
 
               <button
@@ -1879,16 +2152,17 @@ export function EventDetailPage() {
             )}
 
             {USE_MOCKS && (
-              <div
-                className="form-field"
-                style={{ maxWidth: "18rem", marginBottom: "var(--space-4)" }}
-              >
-                <label className="form-label" htmlFor="mock-schedule-scenario">
-                  Demo scenario
+              <div className="schedule-demo-bar">
+                <label
+                  className="schedule-demo-label"
+                  htmlFor="mock-schedule-scenario"
+                >
+                  <span className="demo-badge">Demo scenario</span>
+                  <span>Simulation mode</span>
                 </label>
                 <select
                   id="mock-schedule-scenario"
-                  className="form-select"
+                  className="form-select schedule-demo-select"
                   value={mockScenario}
                   onChange={(e) => handleMockScenarioChange(e.target.value)}
                   disabled={generatingSchedule}
@@ -1977,13 +2251,58 @@ export function EventDetailPage() {
             )}
 
             {!generatingSchedule && !scheduleLoading && !scheduleError && !scheduleResult && (
-              <EmptyState message="No active draft schedule yet. Click Generate schedule to create and save a draft." />
+              <div className="schedule-empty-state">
+                <div className="empty-state-icon" aria-hidden="true">
+                  <svg
+                    width="24"
+                    height="24"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <rect x="3" y="4" width="18" height="18" rx="2" ry="2" />
+                    <line x1="16" y1="2" x2="16" y2="6" />
+                    <line x1="8" y1="2" x2="8" y2="6" />
+                    <line x1="3" y1="10" x2="21" y2="10" />
+                    <path d="M8 14h.01" />
+                    <path d="M12 14h.01" />
+                    <path d="M16 14h.01" />
+                    <path d="M8 18h.01" />
+                    <path d="M12 18h.01" />
+                  </svg>
+                </div>
+                <h3 className="empty-state-title">
+                  No active draft schedule yet
+                </h3>
+                <p className="empty-state-description">
+                  {scheduleBlockers.length > 0
+                    ? `Complete the missing setup items (${scheduleBlockers.join(", ")}) before generating your first schedule.`
+                    : "Run the scheduler to match enrolled candidates, interview rounds, interviewer availability, and rooms into a reviewable draft."}
+                </p>
+                {scheduleBlockers.length === 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={
+                      generatingSchedule ||
+                      scheduleLoading ||
+                      Boolean(scheduleActionBusy)
+                    }
+                    onClick={handleGenerateSchedule}
+                  >
+                    Generate first draft
+                  </button>
+                )}
+              </div>
             )}
           </div>
 
           {scheduleResult && (
             <div className="card">
-              <div className="schedule-summary-bar">
+              <div className="schedule-toolbar">
                 <div className="schedule-counts">
                   <span
                     className={`status-badge ${
@@ -1994,7 +2313,7 @@ export function EventDetailPage() {
                   >
                     {(scheduleResult.draftStatus || "draft").replace(/^./, (c) => c.toUpperCase())} v{scheduleResult.version ?? 1}
                   </span>
-                  <span className="status-badge status-badge-active">
+                  <span className="meta-pill">
                     Scheduled: {scheduleResult.schedule?.length || 0}
                   </span>
                   <span
@@ -2013,24 +2332,30 @@ export function EventDetailPage() {
                     <>
                       <button
                         type="button"
+                        className="btn btn-danger-outline"
+                        disabled={
+                          Boolean(scheduleActionBusy) ||
+                          generatingSchedule ||
+                          scheduleLoading ||
+                          hasPendingRoomUpdates
+                        }
+                        onClick={() => setConfirmDiscardSchedule(true)}
+                      >
+                        {scheduleActionBusy === "discard" ? "Discarding..." : "Discard draft"}
+                      </button>
+                      <button
+                        type="button"
                         className="btn btn-primary"
                         disabled={
                           Boolean(scheduleActionBusy) ||
                           generatingSchedule ||
                           scheduleLoading ||
+                          hasPendingRoomUpdates ||
                           (scheduleResult.schedule?.length || 0) === 0
                         }
                         onClick={() => setConfirmPublishSchedule(true)}
                       >
                         {scheduleActionBusy === "publish" ? "Publishing..." : "Publish schedule"}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-danger"
-                        disabled={Boolean(scheduleActionBusy) || generatingSchedule || scheduleLoading}
-                        onClick={() => setConfirmDiscardSchedule(true)}
-                      >
-                        {scheduleActionBusy === "discard" ? "Discarding..." : "Discard draft"}
                       </button>
                     </>
                   )}
@@ -2086,27 +2411,142 @@ export function EventDetailPage() {
                         const candName =
                           candidateNameById.get(String(item.candidateId)) ||
                           `Candidate #${item.candidateId}`;
+                        const isEditableDraft =
+                          scheduleResult.draftStatus === "draft" && Boolean(item.id);
+                        const assignmentKey = item.id ? String(item.id) : "";
+                        const roomState = assignmentKey
+                          ? roomOptionsByAssignment[assignmentKey]
+                          : null;
+                        const isUpdatingRoom = Boolean(
+                          assignmentKey && updatingRoomByAssignment[assignmentKey]
+                        );
+                        const isLoadingRooms = roomState?.status === "loading";
+                        const availableRooms = roomState?.rooms || [];
+                        const currentRoomInList =
+                          item.roomId &&
+                          availableRooms.some((r) => String(r.id) === String(item.roomId));
+                        const selectId = `assignment-room-${assignmentKey || idx}`;
+
                         return (
                           <div
-                            key={`${item.candidateId}-${item.roundId}-${idx}`}
-                            className="config-row"
+                            key={`${item.candidateId}-${item.roundId}-${assignmentKey || idx}`}
+                            className="assignment-row"
                           >
                             <div>
-                              <strong>
-                                {formatTimeRangeInZone(
-                                  item.startTime,
-                                  item.endTime,
-                                  event.timeZone
-                                )}
-                              </strong>
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: "var(--space-2)",
+                                  flexWrap: "wrap",
+                                  marginBottom: "var(--space-1)",
+                                }}
+                              >
+                                <span className="schedule-time-pill">
+                                  {formatTimeRangeInZone(
+                                    item.startTime,
+                                    item.endTime,
+                                    event.timeZone
+                                  )}
+                                </span>
+                                <span
+                                  className={`meta-pill ${
+                                    item.roomId
+                                      ? "room-badge-assigned"
+                                      : "room-badge-unassigned"
+                                  }`}
+                                >
+                                  {item.roomName || (item.roomId ? `Room #${item.roomId}` : "Unassigned")}
+                                </span>
+                              </div>
                               <p className="event-meta">
                                 {candName} &middot; {item.roundId}
-                                {item.roomName ? ` · ${item.roomName}` : ""}
                               </p>
+                              {isEditableDraft && roomState?.status === "error" && (
+                                <p
+                                  className="event-meta"
+                                  style={{ color: "var(--color-error)" }}
+                                >
+                                  {roomState.error}
+                                </p>
+                              )}
+                              {isEditableDraft &&
+                                roomState?.status === "loaded" &&
+                                availableRooms.length === 0 && (
+                                  <p className="event-meta">
+                                    No rooms available for this time slot.
+                                  </p>
+                                )}
                             </div>
-                            <span className="status-badge status-badge-inactive">
-                              Interviewer #{item.interviewerId}
-                            </span>
+                            <div className="assignment-room-control">
+                              {isEditableDraft && (
+                                <div style={{ display: "flex", alignItems: "center", gap: "var(--space-1)" }}>
+                                  <label
+                                    htmlFor={selectId}
+                                    className="event-meta"
+                                    style={{ margin: 0 }}
+                                  >
+                                    Room:
+                                  </label>
+                                  <select
+                                    id={selectId}
+                                    className="form-select"
+                                    style={{ width: "auto", minWidth: "11rem" }}
+                                    value={item.roomId ? String(item.roomId) : ""}
+                                    disabled={
+                                      isUpdatingRoom ||
+                                      Boolean(scheduleActionBusy) ||
+                                      generatingSchedule
+                                    }
+                                    onFocus={() => {
+                                      if (
+                                        !roomState ||
+                                        roomState.status === "idle" ||
+                                        roomState.status === "error"
+                                      ) {
+                                        loadAssignmentAvailableRooms(
+                                          scheduleResult.scheduleId,
+                                          assignmentKey
+                                        );
+                                      }
+                                    }}
+                                    onChange={(e) =>
+                                      handleChangeAssignmentRoom(
+                                        scheduleResult.scheduleId,
+                                        assignmentKey,
+                                        e.target.value
+                                      )
+                                    }
+                                  >
+                                    <option value="">
+                                      {isUpdatingRoom
+                                        ? "Updating room..."
+                                        : isLoadingRooms
+                                          ? "Loading rooms..."
+                                          : "Unassigned"}
+                                    </option>
+                                    {item.roomId && !currentRoomInList && (
+                                      <option
+                                        value={String(item.roomId)}
+                                        disabled={roomState?.status === "loaded"}
+                                      >
+                                        {item.roomName || `Room #${item.roomId}`}
+                                        {roomState?.status === "loaded" ? " (unavailable)" : ""}
+                                      </option>
+                                    )}
+                                    {availableRooms.map((room) => (
+                                      <option key={room.id} value={room.id}>
+                                        {room.name}
+                                        {room.location ? ` (${room.location})` : ""}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                              )}
+                              <span className="status-badge status-badge-inactive">
+                                Interviewer #{item.interviewerId}
+                              </span>
+                            </div>
                           </div>
                         );
                       })}
@@ -2162,7 +2602,10 @@ export function EventDetailPage() {
                     scheduleResult &&
                     String(scheduleResult.scheduleId) === String(item.id);
                   return (
-                    <div key={item.id} className="config-row">
+                    <div
+                      key={item.id}
+                      className={`config-row${isSelected ? " history-row-active" : ""}`}
+                    >
                       <div>
                         <strong>
                           Version {item.version} &middot; {item.draftStatus}

@@ -613,25 +613,55 @@ export default function CandidateEventDetailPage() {
 
   return (
     <div>
-      <div className="page-header">
-        <div style={{ marginBottom: "var(--space-2)" }}>
-          <Link to="/candidate/events">&larr; Back to my events</Link>
-        </div>
-        <h1 className="page-title">{event.name}</h1>
-        <p className="page-description">
-          {event.startDate} to {event.endDate} &middot; Event timezone:{" "}
-          {event.timeZone}
-        </p>
-        {isEventEnded ? (
-          <div className="warning-inline" style={{ marginTop: "var(--space-3)" }}>
-            This event has ended.
+      <div className="event-hero-card">
+        <Link to="/candidate/events" className="breadcrumb-link">
+          <span aria-hidden="true">&larr;</span> Back to my events
+        </Link>
+
+        <div className="event-hero-top">
+          <div>
+            <div className="event-hero-title-group">
+              <h1 className="event-hero-title">{event.name}</h1>
+              <span
+                className={`status-badge ${
+                  isEventEnded ? "status-badge-inactive" : "status-badge-active"
+                }`}
+              >
+                {isEventEnded ? "Ended" : "Open"}
+              </span>
+            </div>
+
+            <div className="event-meta-pills">
+              <span className="meta-pill">
+                {event.startDate} to {event.endDate}
+              </span>
+              <span className="meta-pill">
+                Event timezone: {event.timeZone}
+              </span>
+            </div>
+
+            {isEventEnded ? (
+              <div
+                className="warning-inline"
+                style={{ marginTop: "var(--space-3)" }}
+              >
+                This event has ended.
+              </div>
+            ) : (
+              <p
+                className="page-description"
+                style={{ marginTop: "var(--space-3)" }}
+              >
+                Add as much free time as you can. Interviews are only scheduled
+                during the event&apos;s working hours.
+              </p>
+            )}
           </div>
-        ) : (
-          <p className="page-description" style={{ marginTop: "var(--space-2)" }}>
-            Add as much free time as you can. Interviews are only scheduled
-            during the event&apos;s working hours.
-          </p>
-        )}
+
+          <Link to="/candidate/interviews" className="btn btn-secondary">
+            My interviews
+          </Link>
+        </div>
       </div>
 
       <AvailabilityCalendar
@@ -652,16 +682,38 @@ export default function CandidateEventDetailPage() {
       />
 
       {!isEventEnded && (
-        <div className="card" style={{ marginTop: "var(--space-6)" }}>
-          <div className="schedule-summary-bar">
-            <div>
-              <h2 className="card-title" style={{ marginBottom: "var(--space-1)" }}>
-                Book interview
-              </h2>
-              <p className="event-meta">
-                Times are shown in {event.timeZone}.
-              </p>
+        <div
+          className="schedule-workspace-card"
+          style={{ marginTop: "var(--space-6)" }}
+        >
+          <div className="schedule-workspace-header">
+            <div className="schedule-workspace-title-wrap">
+              <span className="workspace-icon-badge" aria-hidden="true">
+                <svg
+                  width="20"
+                  height="20"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <rect x="3" y="4" width="18" height="18" rx="2" ry="2" />
+                  <line x1="16" y1="2" x2="16" y2="6" />
+                  <line x1="8" y1="2" x2="8" y2="6" />
+                  <line x1="3" y1="10" x2="21" y2="10" />
+                </svg>
+              </span>
+              <div>
+                <h2 className="schedule-workspace-title">Book interview</h2>
+                <p className="schedule-workspace-subtitle">
+                  1. Choose a round &middot; 2. Hold an open slot &middot; 3.
+                  Confirm before the hold expires ({event.timeZone}).
+                </p>
+              </div>
             </div>
+
             {USE_MOCKS && (
               <label
                 style={{
@@ -704,29 +756,36 @@ export default function CandidateEventDetailPage() {
           )}
 
           {activeHold && (
-            <div
-              className="demo-box"
-              style={{ marginTop: 0, marginBottom: "var(--space-4)" }}
-            >
+            <div className="hold-banner" role="status" aria-live="polite">
               <div
                 className="schedule-summary-bar"
                 style={{ marginBottom: "var(--space-2)" }}
               >
                 <div>
-                  <strong style={{ color: "var(--color-text)" }}>
-                    Held slot
-                    {activeHold.roundId ? ` (${activeHold.roundId})` : ""}:{" "}
-                    {activeHold.startTime && activeHold.endTime
-                      ? formatSlotDateTimeInZone(
-                          activeHold.startTime,
-                          activeHold.endTime,
-                          event.timeZone
-                        )
-                      : `Slot #${activeHold.availabilityId}`}
-                  </strong>
-                  <p className="event-meta">
-                    Expires in {formatCountdown(remainingMs)}
-                  </p>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: "var(--space-2)",
+                      flexWrap: "wrap",
+                      marginBottom: "var(--space-1)",
+                    }}
+                  >
+                    <strong style={{ color: "var(--color-text)" }}>
+                      Held slot
+                      {activeHold.roundId ? ` (${activeHold.roundId})` : ""}:{" "}
+                      {activeHold.startTime && activeHold.endTime
+                        ? formatSlotDateTimeInZone(
+                            activeHold.startTime,
+                            activeHold.endTime,
+                            event.timeZone
+                          )
+                        : `Slot #${activeHold.availabilityId}`}
+                    </strong>
+                    <span className="meta-pill room-badge-assigned">
+                      Expires in {formatCountdown(remainingMs)}
+                    </span>
+                  </div>
                 </div>
                 <div className="form-actions-row">
                   <button
@@ -839,23 +898,29 @@ export default function CandidateEventDetailPage() {
                           overlapsBooking;
 
                         return (
-                          <div key={slotKey} className="config-row">
+                          <div key={slotKey} className="assignment-row">
                             <div>
-                              <strong>
+                              <span className="schedule-time-pill">
                                 {formatTimeRangeInZone(
                                   slot.startTime,
                                   slot.endTime,
                                   event.timeZone
                                 )}
-                              </strong>
+                              </span>
                               {hasOtherHold && (
-                                <p className="event-meta">
+                                <p
+                                  className="event-meta"
+                                  style={{ marginTop: "var(--space-1)" }}
+                                >
                                   Confirm or release your current hold to book
                                   this slot.
                                 </p>
                               )}
                               {overlapsBooking && !hasOtherHold && (
-                                <p className="event-meta">
+                                <p
+                                  className="event-meta"
+                                  style={{ marginTop: "var(--space-1)" }}
+                                >
                                   You already have an interview at this time.
                                 </p>
                               )}

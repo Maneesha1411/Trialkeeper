@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { Link, Navigate, useNavigate } from "react-router-dom";
 import { USE_MOCKS } from "../api/client";
 import { getHomePathForRole, useAuth } from "../context/AuthContext";
@@ -13,6 +13,7 @@ export function RegisterPage() {
   const [role, setRole] = useState("candidate");
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const errorId = useId();
 
   if (!isCheckingSession && isAuthenticated && user) {
     return <Navigate to={getHomePathForRole(user.role)} replace />;
@@ -65,7 +66,7 @@ export function RegisterPage() {
         </p>
 
         {error && (
-          <div className="alert alert-error" role="alert">
+          <div id={errorId} className="alert alert-error" role="alert">
             {error}
           </div>
         )}
@@ -83,6 +84,8 @@ export function RegisterPage() {
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="Alex Rivera"
+              aria-invalid={Boolean(error)}
+              aria-describedby={error ? errorId : undefined}
               required
             />
           </div>
@@ -99,6 +102,8 @@ export function RegisterPage() {
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="you@example.com"
+              aria-invalid={Boolean(error)}
+              aria-describedby={error ? errorId : undefined}
               required
             />
           </div>
@@ -115,6 +120,8 @@ export function RegisterPage() {
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="At least 8 characters"
+              aria-invalid={Boolean(error)}
+              aria-describedby={error ? errorId : undefined}
               minLength={8}
               required
             />

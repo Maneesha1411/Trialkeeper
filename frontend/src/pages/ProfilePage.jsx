@@ -200,7 +200,7 @@ export function ProfilePage() {
           </div>
 
           {profile.role === "candidate" && (
-            <div className="demo-box" style={{ marginTop: 0 }}>
+            <div className="info-callout">
               <div
                 style={{
                   display: "flex",

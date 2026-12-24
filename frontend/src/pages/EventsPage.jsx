@@ -1,13 +1,28 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../api/client";
 import { AlertBanner } from "../components/AlertBanner";
 import { EmptyState, ErrorState, LoadingState } from "../components/StatusViews";
+import { getBrowserTimeZone } from "../utils/timezone";
+
+const COMMON_TIMEZONES = [
+  "Asia/Kolkata",
+  "UTC",
+  "America/New_York",
+  "America/Chicago",
+  "America/Los_Angeles",
+  "Europe/London",
+  "Europe/Berlin",
+  "Asia/Singapore",
+];
 
 export function EventsPage() {
   const [events, setEvents] = useState([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
+
+  const [searchQuery, setSearchQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState("all");
 
   const [name, setName] = useState("");
   const [timeZone, setTimeZone] = useState("Asia/Kolkata");
@@ -22,6 +37,26 @@ export function EventsPage() {
 
   const clearActionError = useCallback(() => setActionError(""), []);
   const clearActionSuccess = useCallback(() => setActionSuccess(""), []);
+
+  const timezoneSuggestions = useMemo(() => {
+    const browserTz = getBrowserTimeZone();
+    return Array.from(new Set([browserTz, ...COMMON_TIMEZONES].filter(Boolean)));
+  }, []);
+
+  const filteredEvents = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return events.filter((ev) => {
+      if (statusFilter === "active" && !ev.isActive) return false;
+      if (statusFilter === "inactive" && ev.isActive) return false;
+      if (!q) return true;
+      return (
+        (ev.name || "").toLowerCase().includes(q) ||
+        (ev.timeZone || "").toLowerCase().includes(q) ||
+        (ev.startDate || "").includes(q) ||
+        (ev.endDate || "").includes(q)
+      );
+    });
+  }, [events, searchQuery, statusFilter]);
 
   const loadEvents = useCallback(async () => {
     setLoading(true);
@@ -138,12 +173,58 @@ export function EventsPage() {
 
       <div className="events-grid">
         <div className="card">
-          <h2 className="card-title">Your events</h2>
+          <div
+            className="schedule-summary-bar"
+            style={{ marginBottom: "var(--space-3)" }}
+          >
+            <h2 className="card-title" style={{ margin: 0 }}>
+              Your events ({filteredEvents.length})
+            </h2>
+          </div>
+
+          {events.length > 0 && (
+            <div className="filter-toolbar">
+              <input
+                type="search"
+                className="form-input filter-search"
+                aria-label="Search events"
+                placeholder="Search by name, date, or timezone..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+              <div
+                className="filter-pills"
+                role="group"
+                aria-label="Filter events by status"
+              >
+                {[
+                  { id: "all", label: "All" },
+                  { id: "active", label: "Active" },
+                  { id: "inactive", label: "Inactive" },
+                ].map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className={`filter-pill${
+                      statusFilter === opt.id ? " active" : ""
+                    }`}
+                    aria-pressed={statusFilter === opt.id}
+                    onClick={() => setStatusFilter(opt.id)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           {events.length === 0 ? (
             <EmptyState message="No events yet. Create your first event using the form." />
+          ) : filteredEvents.length === 0 ? (
+            <EmptyState message="No events match your current search or filter." />
           ) : (
             <div className="event-list">
-              {events.map((ev) => (
+              {filteredEvents.map((ev) => (
                 <div key={ev.id} className="event-item">
                   <div>
                     <div
@@ -217,6 +298,7 @@ export function EventsPage() {
                 id="event-tz"
                 className="form-input"
                 type="text"
+                list="event-tz-options"
                 value={timeZone}
                 onChange={(e) => {
                   setTimeZone(e.target.value);
@@ -225,6 +307,11 @@ export function EventsPage() {
                 placeholder="Asia/Kolkata"
                 required
               />
+              <datalist id="event-tz-options">
+                {timezoneSuggestions.map((tz) => (
+                  <option key={tz} value={tz} />
+                ))}
+              </datalist>
             </div>
 
             <div className="form-grid-2">

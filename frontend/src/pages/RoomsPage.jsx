@@ -177,18 +177,48 @@ export function RoomsPage() {
 
       <div className="events-grid">
         <div className="card">
-          <h2 className="card-title">All rooms</h2>
+          <div
+            className="schedule-summary-bar"
+            style={{ marginBottom: "var(--space-3)" }}
+          >
+            <h2 className="card-title" style={{ margin: 0 }}>
+              All rooms ({rooms.length})
+            </h2>
+          </div>
           {rooms.length === 0 ? (
             <EmptyState message="No rooms yet. Add your first room using the form." />
           ) : (
             <div className="config-list">
               {rooms.map((room) => (
-                <div key={room.id} className="config-row">
+                <div
+                  key={room.id}
+                  className="config-row"
+                  style={
+                    editingRoomId === room.id
+                      ? {
+                          borderColor: "var(--color-accent)",
+                          background: "var(--color-accent-soft)",
+                        }
+                      : undefined
+                  }
+                >
                   <div>
-                    <strong>{room.name}</strong>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: "var(--space-2)",
+                        flexWrap: "wrap",
+                        marginBottom: "var(--space-1)",
+                      }}
+                    >
+                      <strong>{room.name}</strong>
+                      <span className="meta-pill">
+                        Capacity: {room.capacity}
+                      </span>
+                    </div>
                     <p className="event-meta">
-                      {room.location ? `${room.location} · ` : ""}
-                      Capacity: {room.capacity}
+                      {room.location || "No location specified"}
                     </p>
                   </div>
                   <div className="form-actions-row">
@@ -214,9 +244,15 @@ export function RoomsPage() {
         </div>
 
         <div className="card">
-          <h2 className="card-title">
-            {editingRoomId ? "Edit room" : "Add room"}
-          </h2>
+          <div
+            className="schedule-summary-bar"
+            style={{ marginBottom: "var(--space-3)" }}
+          >
+            <h2 className="card-title" style={{ margin: 0 }}>
+              {editingRoomId ? "Edit room" : "Add room"}
+            </h2>
+            {editingRoomId && <span className="meta-pill">Editing</span>}
+          </div>
           <form className="form-stack" onSubmit={handleSubmit}>
             <div className="form-field">
               <label className="form-label" htmlFor="room-name">

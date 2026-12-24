@@ -41,7 +41,7 @@ const mapScheduleMetadata = (row) => ({
   updatedAt: row.updated_at,
 });
 
-const mapAssignment = (row) => ({
+const mapAssignment = (row, roomNameOverride = undefined) => ({
   id: String(row.id),
   scheduleId: String(row.schedule_id),
   eventId: String(row.event_id),
@@ -54,7 +54,7 @@ const mapAssignment = (row) => ({
   roomId: row.room_id === null || row.room_id === undefined
     ? null
     : String(row.room_id),
-  roomName: row.room_name ?? null,
+  roomName: roomNameOverride !== undefined ? roomNameOverride : (row.room_name ?? null),
   startTime: row.start_time,
   endTime: row.end_time,
   createdAt: row.created_at,
@@ -98,7 +98,7 @@ const loadScheduleChildren = async (db, scheduleId) => {
   ]);
 
   return {
-    assignments: assignmentsResult.rows.map(mapAssignment),
+    assignments: assignmentsResult.rows.map((row) => mapAssignment(row)),
     unscheduled: unscheduledResult.rows.map(mapUnscheduled),
   };
 };
@@ -469,13 +469,236 @@ const discardDraftSchedule = async (pool, { scheduleId, coordinatorId }) => {
   }
 };
 
+const listAvailableRoomsForAssignment = async (
+  pool,
+  { scheduleId, assignmentId, coordinatorId }
+) => {
+  const scheduleResult = await pool.query(
+    `SELECT s.id, s.status
+     FROM schedules s
+     JOIN events e ON e.id = s.event_id
+     WHERE s.id = $1
+       AND e.coordinator_id = $2`,
+    [scheduleId, coordinatorId]
+  );
+  if (scheduleResult.rows.length === 0) {
+    throw createHttpError(404, "SCHEDULE_NOT_FOUND", "Schedule not found.");
+  }
+  const schedule = scheduleResult.rows[0];
+  if (schedule.status !== "draft") {
+    throw createHttpError(
+      409,
+      "SCHEDULE_NOT_EDITABLE",
+      `Only draft schedule assignments can be edited (current status: ${schedule.status}).`
+    );
+  }
+
+  const assignmentResult = await pool.query(
+    `SELECT id, room_id, start_time, end_time,
+            start_time::text AS start_time_exact,
+            end_time::text AS end_time_exact
+     FROM schedule_assignments
+     WHERE id = $1
+       AND schedule_id = $2`,
+    [assignmentId, scheduleId]
+  );
+  if (assignmentResult.rows.length === 0) {
+    throw createHttpError(404, "ASSIGNMENT_NOT_FOUND", "Schedule assignment not found.");
+  }
+
+  const assignment = assignmentResult.rows[0];
+  const startExact = assignment.start_time_exact ?? assignment.start_time;
+  const endExact = assignment.end_time_exact ?? assignment.end_time;
+
+  const roomsResult = await pool.query(
+    `SELECT r.id, r.name, r.location, r.capacity
+     FROM rooms r
+     WHERE NOT EXISTS (
+       SELECT 1
+       FROM schedule_assignments sa
+       WHERE sa.schedule_id = $1
+         AND sa.id <> $2
+         AND sa.room_id = r.id
+         AND tstzrange(sa.start_time, sa.end_time, '[)') && tstzrange($3::timestamptz, $4::timestamptz, '[)')
+     )
+       AND NOT EXISTS (
+         SELECT 1
+         FROM interview_bookings b
+         WHERE b.status = 'confirmed'
+           AND b.room_id = r.id
+           AND tstzrange(b.start_time, b.end_time, '[)') && tstzrange($3::timestamptz, $4::timestamptz, '[)')
+       )
+       AND NOT EXISTS (
+         SELECT 1
+         FROM availability_holds h
+         WHERE h.expires_at > clock_timestamp()
+           AND h.room_id = r.id
+           AND tstzrange(h.start_time, h.end_time, '[)') && tstzrange($3::timestamptz, $4::timestamptz, '[)')
+       )
+     ORDER BY LOWER(r.name) ASC, r.id ASC`,
+    [scheduleId, assignmentId, startExact, endExact]
+  );
+
+  return {
+    scheduleId: String(scheduleId),
+    assignmentId: String(assignmentId),
+    currentRoomId:
+      assignment.room_id === null || assignment.room_id === undefined
+        ? null
+        : String(assignment.room_id),
+    rooms: roomsResult.rows.map((row) => ({
+      id: String(row.id),
+      name: row.name,
+      location: row.location ?? "",
+      capacity: Number(row.capacity),
+    })),
+  };
+};
+
+const updateDraftAssignmentRoom = async (
+  pool,
+  { scheduleId, assignmentId, coordinatorId, roomId }
+) => {
+  const client = await pool.connect();
+  let releaseError;
+  try {
+    await client.query("BEGIN");
+
+    const scheduleResult = await client.query(
+      `SELECT s.id, s.status
+       FROM schedules s
+       JOIN events e ON e.id = s.event_id
+       WHERE s.id = $1
+         AND e.coordinator_id = $2
+       FOR UPDATE OF s`,
+      [scheduleId, coordinatorId]
+    );
+    if (scheduleResult.rows.length === 0) {
+      throw createHttpError(404, "SCHEDULE_NOT_FOUND", "Schedule not found.");
+    }
+    const schedule = scheduleResult.rows[0];
+    if (schedule.status !== "draft") {
+      throw createHttpError(
+        409,
+        "SCHEDULE_NOT_EDITABLE",
+        `Only draft schedule assignments can be edited (current status: ${schedule.status}).`
+      );
+    }
+
+    const assignmentResult = await client.query(
+      `SELECT id, schedule_id, event_id, round_id, candidate_id, interviewer_id,
+              availability_id, room_id, start_time, end_time,
+              start_time::text AS start_time_exact,
+              end_time::text AS end_time_exact
+       FROM schedule_assignments
+       WHERE id = $1
+         AND schedule_id = $2
+       FOR UPDATE`,
+      [assignmentId, scheduleId]
+    );
+    if (assignmentResult.rows.length === 0) {
+      throw createHttpError(404, "ASSIGNMENT_NOT_FOUND", "Schedule assignment not found.");
+    }
+    const assignment = assignmentResult.rows[0];
+    const startExact = assignment.start_time_exact ?? assignment.start_time;
+    const endExact = assignment.end_time_exact ?? assignment.end_time;
+
+    let resolvedRoomName = null;
+    if (roomId !== null) {
+      const roomResult = await client.query(
+        `SELECT id, name
+         FROM rooms
+         WHERE id = $1
+         FOR SHARE`,
+        [roomId]
+      );
+      if (roomResult.rows.length === 0) {
+        throw createHttpError(404, "ROOM_NOT_FOUND", "Room not found.");
+      }
+      resolvedRoomName = roomResult.rows[0].name;
+
+      const conflictResult = await client.query(
+        `SELECT 1
+         FROM schedule_assignments sa
+         WHERE sa.schedule_id = $1
+           AND sa.id <> $2
+           AND sa.room_id = $3
+           AND tstzrange(sa.start_time, sa.end_time, '[)') && tstzrange($4::timestamptz, $5::timestamptz, '[)')
+         UNION ALL
+         SELECT 1
+         FROM interview_bookings b
+         WHERE b.status = 'confirmed'
+           AND b.room_id = $3
+           AND tstzrange(b.start_time, b.end_time, '[)') && tstzrange($4::timestamptz, $5::timestamptz, '[)')
+         UNION ALL
+         SELECT 1
+         FROM availability_holds h
+         WHERE h.expires_at > clock_timestamp()
+           AND h.room_id = $3
+           AND tstzrange(h.start_time, h.end_time, '[)') && tstzrange($4::timestamptz, $5::timestamptz, '[)')
+         LIMIT 1`,
+        [scheduleId, assignmentId, roomId, startExact, endExact]
+      );
+      if (conflictResult.rows.length > 0) {
+        throw createHttpError(
+          409,
+          "ROOM_CONFLICT",
+          "Selected room is not available for this interview interval."
+        );
+      }
+    }
+
+    const updatedResult = await client.query(
+      `UPDATE schedule_assignments
+       SET room_id = $1
+       WHERE id = $2
+         AND schedule_id = $3
+       RETURNING id, schedule_id, event_id, round_id, candidate_id,
+                 interviewer_id, availability_id, room_id, start_time, end_time, created_at`,
+      [roomId, assignmentId, scheduleId]
+    );
+
+    await client.query("COMMIT");
+    return mapAssignment(updatedResult.rows[0], resolvedRoomName);
+  } catch (error) {
+    try {
+      await client.query("ROLLBACK");
+    } catch (rollbackError) {
+      releaseError = rollbackError;
+    }
+
+    if (error.code === "23P01" && error.constraint === "schedule_assignments_room_no_overlap") {
+      throw createHttpError(
+        409,
+        "ROOM_CONFLICT",
+        "Selected room overlaps another assignment in this schedule."
+      );
+    }
+    if (error.code === "23503" && error.constraint === "schedule_assignments_room_id_fkey") {
+      throw createHttpError(404, "ROOM_NOT_FOUND", "Room not found.");
+    }
+    if (error.code === "23514") {
+      throw createHttpError(
+        409,
+        "SCHEDULE_NOT_EDITABLE",
+        "Only draft schedule assignments can be edited."
+      );
+    }
+    throw error;
+  } finally {
+    client.release(releaseError);
+  }
+};
+
 module.exports = {
   SCHEDULE_COLUMNS,
   createHttpError,
   discardDraftSchedule,
   getLatestDraftForEvent,
   getScheduleByIdForCoordinator,
+  listAvailableRoomsForAssignment,
   listSchedulesForEvent,
   mapScheduleMetadata,
   persistDraftSchedule,
+  updateDraftAssignmentRoom,
 };

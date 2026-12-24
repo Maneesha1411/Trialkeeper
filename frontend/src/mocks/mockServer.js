@@ -1962,6 +1962,17 @@ export async function handleMockRequest(path, options = {}) {
         schedules
           .filter((s) => String(s.eventId) === eventId)
           .reduce((max, s) => Math.max(max, Number(s.version || 0)), 0) + 1;
+      const nextAssignmentStart =
+        schedules.reduce(
+          (max, s) =>
+            Math.max(
+              max,
+              ...(Array.isArray(s.assignments)
+                ? s.assignments.map((a) => Number(a.id || 0)).filter(Number.isFinite)
+                : [0])
+            ),
+          0
+        ) + 1;
       const nowIso = new Date().toISOString();
       const record = {
         id: nextId,
@@ -1976,7 +1987,7 @@ export async function handleMockRequest(path, options = {}) {
         createdAt: nowIso,
         updatedAt: nowIso,
         assignments: payload.schedule.map((item, idx) => ({
-          id: `${nextId}-${idx + 1}`,
+          id: String(nextAssignmentStart + idx),
           scheduleId: nextId,
           eventId,
           roundId: item.roundId,
@@ -2085,12 +2096,20 @@ export async function handleMockRequest(path, options = {}) {
   const schedulePublishMatch = /^\/api\/schedules\/([^/]+)\/publish$/.exec(
     pathname
   );
+  const assignmentAvailableRoomsMatch =
+    /^\/api\/schedules\/([^/]+)\/assignments\/([^/]+)\/available-rooms$/.exec(
+      pathname
+    );
+  const assignmentRoomMatch =
+    /^\/api\/schedules\/([^/]+)\/assignments\/([^/]+)\/room$/.exec(pathname);
 
   if (
     (eventLatestMatch && method === "GET") ||
     (eventSchedulesMatch && method === "GET") ||
     (scheduleByIdMatch && (method === "GET" || method === "DELETE")) ||
-    (schedulePublishMatch && method === "POST")
+    (schedulePublishMatch && method === "POST") ||
+    (assignmentAvailableRoomsMatch && method === "GET") ||
+    (assignmentRoomMatch && method === "PATCH")
   ) {
     const authHeader = headers.Authorization || headers.authorization;
     if (!authHeader || !authHeader.startsWith("Bearer ")) {
@@ -2159,7 +2178,12 @@ export async function handleMockRequest(path, options = {}) {
     }
 
     const targetScheduleId = decodeURIComponent(
-      (scheduleByIdMatch || schedulePublishMatch)[1]
+      (
+        scheduleByIdMatch ||
+        schedulePublishMatch ||
+        assignmentAvailableRoomsMatch ||
+        assignmentRoomMatch
+      )[1]
     );
     if (!/^[1-9]\d{0,18}$/.test(targetScheduleId)) {
       return jsonResponse(400, {
@@ -2210,6 +2234,180 @@ export async function handleMockRequest(path, options = {}) {
       return jsonResponse(200, {
         message: "Schedule draft discarded successfully.",
         schedule: meta,
+      });
+    }
+
+    if (assignmentAvailableRoomsMatch || assignmentRoomMatch) {
+      if (found.status !== "draft") {
+        return jsonResponse(409, {
+          error: {
+            code: "SCHEDULE_NOT_EDITABLE",
+            message: `Only draft schedule assignments can be edited (current status: ${found.status}).`,
+          },
+        });
+      }
+
+      const targetAssignmentId = decodeURIComponent(
+        (assignmentAvailableRoomsMatch || assignmentRoomMatch)[2]
+      );
+      if (!/^[1-9]\d{0,18}$/.test(targetAssignmentId)) {
+        return jsonResponse(400, {
+          error: {
+            code: "INVALID_ASSIGNMENT_ID",
+            message: "Assignment id must be a positive integer.",
+          },
+        });
+      }
+
+      const assignments = Array.isArray(found.assignments) ? found.assignments : [];
+      const aIdx = assignments.findIndex(
+        (a) => String(a.id) === targetAssignmentId
+      );
+      if (aIdx < 0) {
+        return jsonResponse(404, {
+          error: {
+            code: "ASSIGNMENT_NOT_FOUND",
+            message: "Schedule assignment not found.",
+          },
+        });
+      }
+
+      const targetAssignment = assignments[aIdx];
+      const targetStart = Date.parse(targetAssignment.startTime);
+      const targetEnd = Date.parse(targetAssignment.endTime);
+      const rooms = loadCollection(ROOMS_STORAGE_KEY, createInitialRooms);
+      const bookings = loadCollection(
+        BOOKINGS_STORAGE_KEY,
+        createInitialBookings
+      );
+      const holds = loadCollection(HOLDS_STORAGE_KEY, () => []);
+      const nowMs = Date.now();
+
+      const hasRoomConflict = (candidateRoomId) => {
+        const roomKey = String(candidateRoomId);
+        const draftOverlap = assignments.some(
+          (a) =>
+            String(a.id) !== targetAssignmentId &&
+            a.roomId !== null &&
+            a.roomId !== undefined &&
+            String(a.roomId) === roomKey &&
+            Date.parse(a.startTime) < targetEnd &&
+            Date.parse(a.endTime) > targetStart
+        );
+        if (draftOverlap) return true;
+
+        const bookingOverlap = bookings.some(
+          (b) =>
+            (b.status || "confirmed") === "confirmed" &&
+            b.roomId !== null &&
+            b.roomId !== undefined &&
+            String(b.roomId) === roomKey &&
+            Date.parse(b.startTime) < targetEnd &&
+            Date.parse(b.endTime) > targetStart
+        );
+        if (bookingOverlap) return true;
+
+        return holds.some((h) => {
+          if (h.roomId === null || h.roomId === undefined) return false;
+          if (String(h.roomId) !== roomKey) return false;
+          if (h.expiresAt && Date.parse(h.expiresAt) <= nowMs) return false;
+          return (
+            Date.parse(h.startTime) < targetEnd &&
+            Date.parse(h.endTime) > targetStart
+          );
+        });
+      };
+
+      if (assignmentAvailableRoomsMatch && method === "GET") {
+        const availableRooms = rooms
+          .filter((r) => !hasRoomConflict(r.id))
+          .sort(
+            (a, b) =>
+              String(a.name).toLowerCase().localeCompare(String(b.name).toLowerCase()) ||
+              Number(a.id) - Number(b.id)
+          )
+          .map((r) => ({
+            id: String(r.id),
+            name: r.name,
+            location: r.location ?? "",
+            capacity: Number(r.capacity ?? 1),
+          }));
+
+        return jsonResponse(200, {
+          scheduleId: String(found.id),
+          assignmentId: String(targetAssignment.id),
+          currentRoomId:
+            targetAssignment.roomId !== undefined &&
+            targetAssignment.roomId !== null
+              ? String(targetAssignment.roomId)
+              : null,
+          rooms: availableRooms,
+        });
+      }
+
+      // PATCH /api/schedules/:scheduleId/assignments/:assignmentId/room
+      if (
+        !body ||
+        typeof body !== "object" ||
+        Array.isArray(body) ||
+        Object.keys(body).length !== 1 ||
+        !Object.hasOwn(body, "roomId")
+      ) {
+        return jsonResponse(400, {
+          error: {
+            code: "INVALID_REQUEST",
+            message: "Request body must contain only roomId.",
+          },
+        });
+      }
+
+      let nextRoomId = null;
+      let nextRoomName = null;
+      if (body.roomId !== null) {
+        const rawRoomId = String(body.roomId);
+        if (!/^[1-9]\d{0,18}$/.test(rawRoomId)) {
+          return jsonResponse(400, {
+            error: {
+              code: "INVALID_ROOM_ID",
+              message: "roomId must be null or a positive integer.",
+            },
+          });
+        }
+        const room = rooms.find((r) => String(r.id) === rawRoomId);
+        if (!room) {
+          return jsonResponse(404, {
+            error: { code: "ROOM_NOT_FOUND", message: "Room not found." },
+          });
+        }
+        if (hasRoomConflict(rawRoomId)) {
+          return jsonResponse(409, {
+            error: {
+              code: "ROOM_CONFLICT",
+              message: "Selected room is not available for this interview interval.",
+            },
+          });
+        }
+        nextRoomId = String(room.id);
+        nextRoomName = room.name;
+      }
+
+      const updatedAssignment = {
+        ...targetAssignment,
+        roomId: nextRoomId,
+        roomName: nextRoomName,
+      };
+      const updatedAssignments = [...assignments];
+      updatedAssignments[aIdx] = updatedAssignment;
+      schedules[idx] = {
+        ...found,
+        assignments: updatedAssignments,
+        updatedAt: new Date().toISOString(),
+      };
+      saveCollection(SCHEDULES_STORAGE_KEY, schedules);
+
+      return jsonResponse(200, {
+        message: "Assignment room updated successfully.",
+        assignment: updatedAssignment,
       });
     }
 
