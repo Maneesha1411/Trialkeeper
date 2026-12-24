@@ -21,6 +21,9 @@ export function CoordinatorHomePage() {
           <Link to="/coordinator/events" className="btn btn-primary">
             Manage events
           </Link>
+          <Link to="/coordinator/rooms" className="btn btn-secondary">
+            Manage rooms
+          </Link>
           <Link to="/coordinator/profile" className="btn btn-secondary">
             Edit profile
           </Link>

@@ -223,11 +223,74 @@ export function createInitialBookings() {
       interviewerId: 2,
       eventId: "1",
       roundId: "System Design",
+      roomName: "Room A - Cedar",
       startTime: "2027-01-14T05:30:00.000Z",
       endTime: "2027-01-14T06:30:00.000Z",
       status: "confirmed",
       cancelledAt: null,
       createdAt: "2026-12-22T10:00:00.000Z",
+    },
+  ];
+}
+
+export function createInitialRooms() {
+  return [
+    {
+      id: "1",
+      name: "Room A - Cedar",
+      location: "Floor 3, East Wing",
+      capacity: 4,
+    },
+    {
+      id: "2",
+      name: "Room B - Maple",
+      location: "Floor 3, West Wing",
+      capacity: 2,
+    },
+  ];
+}
+
+export function createInitialNotifications() {
+  return [
+    {
+      id: "1",
+      userId: 1,
+      type: "booking_confirmed",
+      title: "Interview confirmed",
+      message: "Your System Design interview is confirmed in Room A - Cedar.",
+      eventId: "1",
+      isRead: false,
+      createdAt: "2026-12-24T08:00:00.000Z",
+    },
+    {
+      id: "2",
+      userId: 1,
+      type: "event_enrolled",
+      title: "Enrolled in event",
+      message: "You have been enrolled in Winter Engineering Hiring Drive.",
+      eventId: "1",
+      isRead: true,
+      createdAt: "2026-12-23T09:00:00.000Z",
+    },
+    {
+      id: "3",
+      userId: 2,
+      type: "booking_confirmed",
+      title: "New interview booked",
+      message: "Alex Rivera booked System Design in Room A - Cedar.",
+      eventId: "1",
+      isRead: false,
+      createdAt: "2026-12-24T08:00:00.000Z",
+    },
+    {
+      id: "4",
+      userId: 3,
+      type: "booking_confirmed",
+      title: "New candidate booking",
+      message: "Alex Rivera booked System Design for Winter Engineering Hiring Drive.",
+      eventId: "1",
+      isRead: false,
+      createdAt: "2026-12-24T08:00:00.000Z",
     },
   ];
 }

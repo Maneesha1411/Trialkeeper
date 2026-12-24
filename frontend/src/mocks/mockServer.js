@@ -5,6 +5,8 @@ import {
   createInitialEnrollments,
   createInitialEvents,
   createInitialEventSlots,
+  createInitialNotifications,
+  createInitialRooms,
   createInitialRounds,
   createInitialWorkingHours,
   DEMO_USERS,
@@ -17,6 +19,8 @@ const CANDIDATE_AVAILABILITY_STORAGE_KEY =
 const EVENT_SLOTS_STORAGE_KEY = "trialkeeper_mock_event_slots";
 const HOLDS_STORAGE_KEY = "trialkeeper_mock_holds";
 const BOOKINGS_STORAGE_KEY = "trialkeeper_mock_bookings";
+const ROOMS_STORAGE_KEY = "trialkeeper_mock_rooms";
+const NOTIFICATIONS_STORAGE_KEY = "trialkeeper_mock_notifications";
 const EVENTS_STORAGE_KEY = "trialkeeper_mock_events";
 const WORKING_HOURS_STORAGE_KEY = "trialkeeper_mock_working_hours";
 const ROUNDS_STORAGE_KEY = "trialkeeper_mock_rounds";
@@ -1361,6 +1365,7 @@ export async function handleMockRequest(path, options = {}) {
             interviewerName: inter?.name || `Interviewer #${b.interviewerId}`,
             interviewerEmail: inter?.email || "",
             roundId: b.roundId ?? null,
+            roomName: b.roomName ?? null,
             startTime: b.startTime,
             endTime: b.endTime,
             status: b.status || "confirmed",
@@ -1493,6 +1498,7 @@ export async function handleMockRequest(path, options = {}) {
           endTime: b.endTime,
           eventId: b.eventId ?? null,
           roundId: b.roundId ?? null,
+          roomName: b.roomName ?? null,
           status: b.status || "confirmed",
           cancelledAt: b.cancelledAt ?? null,
         }));
@@ -1525,6 +1531,7 @@ export async function handleMockRequest(path, options = {}) {
             endTime: b.endTime,
             eventId: b.eventId ?? null,
             roundId: b.roundId ?? null,
+            roomName: b.roomName ?? null,
             status: b.status || "confirmed",
             cancelledAt: b.cancelledAt ?? null,
           };
@@ -1918,6 +1925,7 @@ export async function handleMockRequest(path, options = {}) {
           candidateId: String(en.candidateId),
           roundId: round.roundId,
           interviewerId: "2",
+          roomName: roundIdx % 2 === 0 ? "Room A - Cedar" : "Room B - Maple",
           startTime: startIso,
           endTime: endIso,
         });
@@ -1975,6 +1983,160 @@ export async function handleMockRequest(path, options = {}) {
       unscheduled: [],
       errors: [],
     });
+  }
+
+  if (pathname.startsWith("/api/rooms")) {
+    const authHeader = headers.Authorization || headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return jsonResponse(401, {
+        message: "Access denied. Please provide a valid token.",
+      });
+    }
+    const decoded = parseMockToken(authHeader);
+    if (!decoded) {
+      return jsonResponse(401, { message: "Invalid or expired token." });
+    }
+    if (decoded.role !== "coordinator") {
+      return jsonResponse(403, {
+        message: "You do not have permission to access this resource.",
+      });
+    }
+
+    const rooms = loadCollection(ROOMS_STORAGE_KEY, createInitialRooms);
+
+    if (pathname === "/api/rooms" && method === "GET") {
+      return jsonResponse(200, { rooms });
+    }
+
+    if (pathname === "/api/rooms" && method === "POST") {
+      const name = typeof body?.name === "string" ? body.name.trim() : "";
+      if (!name) {
+        return eventError(400, "INVALID_ROOM", "Room name is required.");
+      }
+      const location =
+        typeof body?.location === "string" ? body.location.trim() : "";
+      const capacity = Number.isInteger(body?.capacity) ? body.capacity : 1;
+      if (capacity < 1) {
+        return eventError(
+          400,
+          "INVALID_ROOM",
+          "capacity must be a positive integer."
+        );
+      }
+      const created = {
+        id: String(
+          rooms.reduce((max, r) => Math.max(max, Number(r.id)), 0) + 1
+        ),
+        name,
+        location,
+        capacity,
+      };
+      rooms.push(created);
+      saveCollection(ROOMS_STORAGE_KEY, rooms);
+      return jsonResponse(201, { room: created });
+    }
+
+    const roomMatch = /^\/api\/rooms\/([^/]+)$/.exec(pathname);
+    if (roomMatch) {
+      const roomId = decodeURIComponent(roomMatch[1]);
+      const idx = rooms.findIndex((r) => r.id === roomId);
+      if (idx === -1) {
+        return eventError(404, "ROOM_NOT_FOUND", "Room not found.");
+      }
+      if (method === "PATCH") {
+        const current = rooms[idx];
+        const nextName = Object.hasOwn(body || {}, "name")
+          ? String(body.name || "").trim()
+          : current.name;
+        if (!nextName) {
+          return eventError(400, "INVALID_ROOM", "Room name is required.");
+        }
+        const nextLocation = Object.hasOwn(body || {}, "location")
+          ? String(body.location || "").trim()
+          : current.location;
+        const nextCapacity = Object.hasOwn(body || {}, "capacity")
+          ? body.capacity
+          : current.capacity;
+        if (!Number.isInteger(nextCapacity) || nextCapacity < 1) {
+          return eventError(
+            400,
+            "INVALID_ROOM",
+            "capacity must be a positive integer."
+          );
+        }
+        const updated = {
+          ...current,
+          name: nextName,
+          location: nextLocation,
+          capacity: nextCapacity,
+        };
+        rooms[idx] = updated;
+        saveCollection(ROOMS_STORAGE_KEY, rooms);
+        return jsonResponse(200, { room: updated });
+      }
+      if (method === "DELETE") {
+        rooms.splice(idx, 1);
+        saveCollection(ROOMS_STORAGE_KEY, rooms);
+        return jsonResponse(200, { message: "Room deleted successfully." });
+      }
+    }
+  }
+
+  if (pathname.startsWith("/api/notifications")) {
+    const authHeader = headers.Authorization || headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return jsonResponse(401, {
+        message: "Access denied. Please provide a valid token.",
+      });
+    }
+    const decoded = parseMockToken(authHeader);
+    if (!decoded) {
+      return jsonResponse(401, { message: "Invalid or expired token." });
+    }
+
+    const notifications = loadCollection(
+      NOTIFICATIONS_STORAGE_KEY,
+      createInitialNotifications
+    );
+
+    if (pathname === "/api/notifications" && method === "GET") {
+      const own = notifications
+        .filter((n) => n.userId === decoded.userId)
+        .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+        .map(({ id, type, title, message, eventId, isRead, createdAt }) => ({
+          id,
+          type,
+          title,
+          message,
+          eventId,
+          isRead,
+          createdAt,
+        }));
+      const unreadCount = own.filter((n) => !n.isRead).length;
+      return jsonResponse(200, { unreadCount, notifications: own });
+    }
+
+    if (pathname === "/api/notifications/read-all" && method === "PATCH") {
+      const updated = notifications.map((n) =>
+        n.userId === decoded.userId ? { ...n, isRead: true } : n
+      );
+      saveCollection(NOTIFICATIONS_STORAGE_KEY, updated);
+      return jsonResponse(200, { message: "All notifications marked as read." });
+    }
+
+    const readMatch = /^\/api\/notifications\/([^/]+)\/read$/.exec(pathname);
+    if (readMatch && method === "PATCH") {
+      const notifId = decodeURIComponent(readMatch[1]);
+      const idx = notifications.findIndex(
+        (n) => n.id === notifId && n.userId === decoded.userId
+      );
+      if (idx === -1) {
+        return jsonResponse(404, { message: "Notification not found." });
+      }
+      notifications[idx] = { ...notifications[idx], isRead: true };
+      saveCollection(NOTIFICATIONS_STORAGE_KEY, notifications);
+      return jsonResponse(200, { message: "Notification marked as read." });
+    }
   }
 
   return jsonResponse(404, { message: "Endpoint not found." });

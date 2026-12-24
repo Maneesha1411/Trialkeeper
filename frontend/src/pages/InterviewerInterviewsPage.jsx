@@ -160,6 +160,7 @@ export function InterviewerInterviewsPage() {
                     <p className="event-meta">
                       {booking.candidateName || `Candidate #${booking.candidateId}`}
                       {booking.roundId ? ` · ${booking.roundId}` : ""}
+                      {booking.roomName ? ` · ${booking.roomName}` : ""}
                     </p>
                   </div>
 

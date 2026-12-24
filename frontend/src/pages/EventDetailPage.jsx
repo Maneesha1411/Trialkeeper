@@ -1582,6 +1582,7 @@ export function EventDetailPage() {
                         {booking.interviewerName ||
                           `#${booking.interviewerId}`}
                         {booking.roundId ? ` · ${booking.roundId}` : ""}
+                        {booking.roomName ? ` · Room: ${booking.roomName}` : ""}
                       </p>
                     </div>
                     {isConfirmed && isFuture && (
@@ -1768,6 +1769,7 @@ export function EventDetailPage() {
                               </strong>
                               <p className="event-meta">
                                 {candName} &middot; {item.roundId}
+                                {item.roomName ? ` · ${item.roomName}` : ""}
                               </p>
                             </div>
                             <span className="status-badge status-badge-inactive">

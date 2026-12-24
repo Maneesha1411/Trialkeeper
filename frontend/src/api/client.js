@@ -490,6 +490,7 @@ export const api = {
                 ? String(b.eventId)
                 : null,
             roundId: b.roundId ?? null,
+            roomName: b.roomName ?? null,
             status: b.status || "confirmed",
             cancelledAt: b.cancelledAt ?? null,
           }))
@@ -517,6 +518,7 @@ export const api = {
                 ? String(b.eventId)
                 : null,
             roundId: b.roundId ?? null,
+            roomName: b.roomName ?? null,
             status: b.status || "confirmed",
             cancelledAt: b.cancelledAt ?? null,
           }))
@@ -541,6 +543,7 @@ export const api = {
             interviewerName: b.interviewerName,
             interviewerEmail: b.interviewerEmail,
             roundId: b.roundId ?? null,
+            roomName: b.roomName ?? null,
             startTime: b.startTime,
             endTime: b.endTime,
             status: b.status || "confirmed",
@@ -625,6 +628,78 @@ export const api = {
   async cancelBooking(bookingId) {
     return request(`/api/bookings/${encodeURIComponent(bookingId)}`, {
       method: "DELETE",
+    });
+  },
+
+  async getRooms() {
+    const data = await request("/api/rooms", {
+      method: "GET",
+      notFoundFallback: "This isn't available yet.",
+    });
+    return {
+      rooms: Array.isArray(data.rooms)
+        ? data.rooms.map((r) => ({
+            id: String(r.id),
+            name: r.name,
+            location: r.location ?? "",
+            capacity: r.capacity ?? 1,
+          }))
+        : [],
+    };
+  },
+
+  async createRoom(payload) {
+    const data = await request("/api/rooms", {
+      method: "POST",
+      body: payload,
+      notFoundFallback: "This isn't available yet.",
+    });
+    return { room: { ...data.room, id: String(data.room.id) } };
+  },
+
+  async updateRoom(id, payload) {
+    const data = await request(`/api/rooms/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: payload,
+      notFoundFallback: "This isn't available yet.",
+    });
+    return { room: { ...data.room, id: String(data.room.id) } };
+  },
+
+  async deleteRoom(id) {
+    return request(`/api/rooms/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+      notFoundFallback: "This isn't available yet.",
+    });
+  },
+
+  async getNotifications() {
+    const data = await request("/api/notifications", {
+      method: "GET",
+      notFoundFallback: "This isn't available yet.",
+    });
+    return {
+      unreadCount: data.unreadCount ?? 0,
+      notifications: Array.isArray(data.notifications)
+        ? data.notifications.map((n) => ({
+            ...n,
+            id: String(n.id),
+          }))
+        : [],
+    };
+  },
+
+  async markNotificationRead(id) {
+    return request(`/api/notifications/${encodeURIComponent(id)}/read`, {
+      method: "PATCH",
+      notFoundFallback: "This isn't available yet.",
+    });
+  },
+
+  async markAllNotificationsRead() {
+    return request("/api/notifications/read-all", {
+      method: "PATCH",
+      notFoundFallback: "This isn't available yet.",
     });
   },
 };

@@ -183,6 +183,7 @@ export function CandidateInterviewsPage() {
                     <p className="event-meta">
                       {eventLabel}
                       {booking.roundId ? ` · ${booking.roundId}` : ""}
+                      {booking.roomName ? ` · ${booking.roomName}` : ""}
                     </p>
                   </div>
 
