@@ -4,6 +4,11 @@ const {
   isValidPositiveInt,
   isValidTimestamp,
 } = require("../utils/validators");
+const {
+  subtractAvailabilityWindows,
+  subtractIntervals,
+  toMillis,
+} = require("../utils/intervals");
 
 const errorResponse = (res, status, code, message) =>
   res.status(status).json({ error: { code, message } });
@@ -192,43 +197,128 @@ const getEventSlots = async (req, res) => {
     return;
   }
 
+  const rawRoundId = req.query.roundId;
+  let roundId = null;
+  if (rawRoundId !== undefined) {
+    if (
+      typeof rawRoundId !== "string" ||
+      !rawRoundId.trim() ||
+      rawRoundId.trim().length > 100
+    ) {
+      return errorResponse(res, 400, "INVALID_ROUND_ID", "roundId must be a non-empty string.");
+    }
+    roundId = rawRoundId.trim();
+  }
+
   try {
     const event = await loadEnrolledActiveEvent(ids.eventId, ids.candidateId);
     if (!event) {
       return errorResponse(res, 404, "EVENT_NOT_FOUND", "Event not found.");
     }
 
-    // Phase 1 returns unbooked, unheld future interviewer availability windows
-    // overlapping the event range. Phase 2 will upgrade this to sub-slot intervals.
-    const result = await pool.query(
-      `SELECT a.id, a.start_time, a.end_time
-       FROM interviewer_availability a
-       WHERE a.start_time < $2
-         AND a.end_time > $1
-         AND a.start_time > clock_timestamp()
-         AND NOT EXISTS (
-           SELECT 1
-           FROM interview_bookings b
-           WHERE b.availability_id = a.id
-         )
-         AND NOT EXISTS (
-           SELECT 1
-           FROM availability_holds h
-           WHERE h.availability_id = a.id
-             AND h.expires_at > clock_timestamp()
-             AND h.candidate_id <> $3
-         )
-       ORDER BY a.start_time ASC, a.id ASC`,
-      [event.range_start, event.range_end, ids.candidateId]
+    let minDurationMinutes = 0;
+    if (roundId !== null) {
+      const roundResult = await pool.query(
+        `SELECT duration_minutes
+         FROM event_rounds
+         WHERE event_id = $1 AND round_id = $2`,
+        [ids.eventId, roundId]
+      );
+      if (roundResult.rows.length === 0) {
+        return errorResponse(res, 404, "ROUND_NOT_FOUND", "Interview round not found.");
+      }
+      minDurationMinutes = Number(roundResult.rows[0].duration_minutes);
+    }
+
+    const [windowsResult, blockedResult, candidateBookingsResult] = await Promise.all([
+      pool.query(
+        `SELECT a.id, a.interviewer_id, a.start_time, a.end_time,
+                clock_timestamp() AS db_now
+         FROM interviewer_availability a
+         WHERE a.start_time < $2
+           AND a.end_time > GREATEST($1::timestamptz, clock_timestamp())
+         ORDER BY a.start_time ASC, a.id ASC`,
+        [event.range_start, event.range_end]
+      ),
+      pool.query(
+        `SELECT b.interviewer_id, b.start_time, b.end_time
+         FROM interview_bookings b
+         WHERE b.status = 'confirmed'
+           AND b.start_time < $2
+           AND b.end_time > GREATEST($1::timestamptz, clock_timestamp())
+         UNION ALL
+         SELECT h.interviewer_id, h.start_time, h.end_time
+         FROM availability_holds h
+         WHERE h.expires_at > clock_timestamp()
+           AND h.candidate_id <> $3
+           AND h.start_time < $2
+           AND h.end_time > GREATEST($1::timestamptz, clock_timestamp())`,
+        [event.range_start, event.range_end, ids.candidateId]
+      ),
+      pool.query(
+        `SELECT b.start_time, b.end_time
+         FROM interview_bookings b
+         WHERE b.status = 'confirmed'
+           AND b.candidate_id = $3
+           AND b.start_time < $2
+           AND b.end_time > GREATEST($1::timestamptz, clock_timestamp())`,
+        [event.range_start, event.range_end, ids.candidateId]
+      ),
+    ]);
+
+    if (windowsResult.rows.length === 0) {
+      return res.status(200).json({ slots: [] });
+    }
+
+    const dbNowMs = toMillis(windowsResult.rows[0].db_now);
+    const effectiveRangeStart = Math.max(
+      toMillis(event.range_start),
+      Number.isFinite(dbNowMs) ? dbNowMs : Date.now()
     );
 
-    return res.status(200).json({
-      slots: result.rows.map((row) => ({
+    const blockedByInterviewer = new Map();
+    for (const row of blockedResult.rows) {
+      const key = String(row.interviewer_id);
+      blockedByInterviewer.set(key, [
+        ...(blockedByInterviewer.get(key) || []),
+        { startTime: row.start_time, endTime: row.end_time },
+      ]);
+    }
+
+    const candidateBlocked = candidateBookingsResult.rows.map((row) => ({
+      startTime: row.start_time,
+      endTime: row.end_time,
+    }));
+
+    const minDurationMs = minDurationMinutes * 60 * 1000;
+    const rawSlots = subtractAvailabilityWindows(
+      windowsResult.rows.map((row) => ({
         availabilityId: String(row.id),
+        interviewerId: String(row.interviewer_id),
         startTime: row.start_time,
         endTime: row.end_time,
       })),
-    });
+      blockedByInterviewer,
+      {
+        rangeStart: effectiveRangeStart,
+        rangeEnd: event.range_end,
+        minDurationMinutes: 0,
+      }
+    );
+
+    const slots = candidateBlocked.length === 0
+      ? rawSlots.filter((s) => toMillis(s.endTime) - toMillis(s.startTime) >= minDurationMs)
+      : rawSlots.flatMap((slot) =>
+          subtractIntervals([slot], candidateBlocked, 0)
+            .filter((part) => toMillis(part.endTime) - toMillis(part.startTime) >= minDurationMs)
+            .map((part) => ({
+              availabilityId: slot.availabilityId,
+              startTime: part.startTime,
+              endTime: part.endTime,
+            }))
+        );
+
+    return res.status(200).json({ slots });
   } catch (error) {
     console.error("Event slots lookup error:", error.code || "database error");
     return res.status(500).json({

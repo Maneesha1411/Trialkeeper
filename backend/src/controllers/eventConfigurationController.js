@@ -75,6 +75,14 @@ const respondToDatabaseError = (res, error, operation) => {
     );
   }
   if (error.code === "23503") {
+    if (operation === "Round deletion") {
+      return errorResponse(
+        res,
+        409,
+        "ROUND_IN_USE",
+        "Interview round cannot be deleted while bookings reference it."
+      );
+    }
     return errorResponse(res, 404, "EVENT_NOT_FOUND", "Event not found.");
   }
   console.error(`${operation} error:`, error.code || "database error");

@@ -1,13 +1,17 @@
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const http = require("node:http");
+const path = require("node:path");
 const { test } = require("node:test");
 const express = require("express");
 const jwt = require("jsonwebtoken");
-const pool = require("../src/config/db");
-const scheduleRoutes = require("../src/routes/scheduleRoutes");
+require("dotenv").config({ path: path.resolve(__dirname, "..", ".env") });
+const { assertSafeLocalPgIntegration } = require("./helpers/pgTestGuard");
 
-const enabled = process.env.TRIALKEEPER_PG_INTEGRATION === "1";
+const guard = assertSafeLocalPgIntegration(process.env);
+const enabled = guard.enabled;
+const pool = enabled ? require("../src/config/db") : null;
+const scheduleRoutes = enabled ? require("../src/routes/scheduleRoutes") : null;
 const originalFetch = global.fetch;
 
 const tokenFor = (userId) =>
@@ -17,7 +21,7 @@ const tokenFor = (userId) =>
 
 test("PostgreSQL scheduling input uses event data and excludes confirmed bookings", async (t) => {
   if (!enabled) {
-    t.skip("Set TRIALKEEPER_PG_INTEGRATION=1 to run against PostgreSQL.");
+    t.skip(guard.reason);
     return;
   }
 
@@ -166,8 +170,11 @@ test("PostgreSQL scheduling input uses event data and excludes confirmed booking
     availabilityIds.push(availability.rows[0].id);
   }
   await pool.query(
-    `INSERT INTO interview_bookings (availability_id, candidate_id)
-     VALUES ($1, $2)`,
+    `INSERT INTO interview_bookings
+       (availability_id, interviewer_id, candidate_id, start_time, end_time, status)
+     SELECT id, interviewer_id, $2, start_time, end_time, 'confirmed'
+     FROM interviewer_availability
+     WHERE id = $1`,
     [availabilityIds[1], candidate.rows[0].id]
   );
 

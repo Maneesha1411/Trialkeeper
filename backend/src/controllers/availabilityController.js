@@ -183,9 +183,10 @@ const deleteOwnFutureAvailability = async (req, res) => {
     );
 
     const bookingResult = await client.query(
-      `SELECT availability_id
+      `SELECT id
        FROM interview_bookings
-       WHERE availability_id = $1`,
+       WHERE availability_id = $1
+         AND status = 'confirmed'`,
       [id]
     );
 
@@ -231,7 +232,7 @@ const deleteOwnFutureAvailability = async (req, res) => {
 
     if (error.code === "23503") {
       return res.status(409).json({
-        message: "Availability with a confirmed booking cannot be deleted.",
+        message: "Availability referenced by booking history (including cancelled bookings) cannot be deleted.",
       });
     }
 

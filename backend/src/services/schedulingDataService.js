@@ -1,42 +1,10 @@
+const { subtractIntervals } = require("../utils/intervals");
+
 const asIsoString = (value) =>
   value instanceof Date ? value.toISOString() : new Date(value).toISOString();
 
 const normalizeSkill = (value) =>
   value.trim().toLowerCase().replace(/ß/g, "ss").replace(/ς/g, "σ");
-
-const subtractIntervals = (intervals, blockedIntervals, bufferMinutes) => {
-  const bufferMs = bufferMinutes * 60 * 1000;
-  let available = intervals.map((interval) => ({
-    start: Date.parse(interval.startTime),
-    end: Date.parse(interval.endTime),
-  }));
-
-  for (const blocked of blockedIntervals) {
-    const blockedStart = Date.parse(blocked.startTime) - bufferMs;
-    const blockedEnd = Date.parse(blocked.endTime) + bufferMs;
-    available = available.flatMap((interval) => {
-      if (blockedEnd <= interval.start || blockedStart >= interval.end) {
-        return [interval];
-      }
-
-      const remaining = [];
-      if (blockedStart > interval.start) {
-        remaining.push({ start: interval.start, end: blockedStart });
-      }
-      if (blockedEnd < interval.end) {
-        remaining.push({ start: blockedEnd, end: interval.end });
-      }
-      return remaining;
-    });
-  }
-
-  return available
-    .filter((interval) => interval.end > interval.start)
-    .map((interval) => ({
-      startTime: new Date(interval.start).toISOString(),
-      endTime: new Date(interval.end).toISOString(),
-    }));
-};
 
 const missingDataError = (message, path) => {
   const error = new Error(message);
@@ -126,16 +94,15 @@ const loadSchedulingRequest = async (pool, eventId, coordinatorId) => {
         [event.range_start, event.range_end]
       ),
       pool.query(
-        `SELECT b.candidate_id, a.interviewer_id, a.start_time, a.end_time
+        `SELECT b.candidate_id, b.interviewer_id, b.start_time, b.end_time
          FROM interview_bookings b
-         JOIN interviewer_availability a ON a.id = b.availability_id
-         WHERE a.start_time < $1 AND a.end_time > $2
+         WHERE b.status = 'confirmed'
+           AND b.start_time < $1 AND b.end_time > $2
          UNION ALL
-         SELECT h.candidate_id, a.interviewer_id, a.start_time, a.end_time
+         SELECT h.candidate_id, h.interviewer_id, h.start_time, h.end_time
          FROM availability_holds h
-         JOIN interviewer_availability a ON a.id = h.availability_id
          WHERE h.expires_at > clock_timestamp()
-           AND a.start_time < $1 AND a.end_time > $2`,
+           AND h.start_time < $1 AND h.end_time > $2`,
         [event.range_end, event.range_start]
       ),
     ]);
