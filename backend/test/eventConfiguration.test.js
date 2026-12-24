@@ -8,12 +8,14 @@ const eventRoutes = require("../src/routes/eventRoutes");
 
 const previousJwtSecret = process.env.JWT_SECRET;
 const originalQuery = pool.query;
+const originalConnect = pool.connect;
 const testJwtSecret = "event-configuration-tests-only-secret";
 let server;
 let baseUrl;
 let eventIsOwned;
 let queries;
 let databaseError;
+let releaseCalls;
 
 const tokenFor = (userId, role) =>
   jwt.sign({ userId, role }, testJwtSecret, { expiresIn: "5m" });
@@ -64,9 +66,13 @@ beforeEach(() => {
   eventIsOwned = true;
   queries = [];
   databaseError = null;
-  pool.query = async (sql, values = []) => {
+  releaseCalls = [];
+  const runQuery = async (sql, values = [], tx = false) => {
     const normalized = sql.replace(/\s+/g, " ").trim();
-    queries.push({ sql: normalized, values });
+    queries.push({ sql: normalized, values, tx });
+    if (normalized === "BEGIN" || normalized === "COMMIT" || normalized === "ROLLBACK") {
+      return { rows: [] };
+    }
     if (databaseError) {
       throw databaseError;
     }
@@ -96,10 +102,18 @@ beforeEach(() => {
     }
     throw new Error(`Unexpected configuration query: ${normalized}`);
   };
+  pool.query = (sql, values) => runQuery(sql, values, false);
+  pool.connect = async () => ({
+    query: (sql, values) => runQuery(sql, values, true),
+    release: (err) => {
+      releaseCalls.push(err);
+    },
+  });
 });
 
 after(async () => {
   pool.query = originalQuery;
+  pool.connect = originalConnect;
   if (previousJwtSecret === undefined) {
     delete process.env.JWT_SECRET;
   } else {
@@ -249,13 +263,18 @@ test("rounds can be listed, created, updated, and deleted with solver-compatible
   const created = await createResponse.json();
   assert.equal(createResponse.status, 201);
   assert.equal(created.round.roundId, "technical");
-  assert.deepEqual(queries[3].values, [
+  const createTx = queries.filter((q) => q.tx);
+  assert.equal(createTx[0].sql, "BEGIN");
+  assert.match(createTx[1].sql, /SELECT id FROM events.*FOR NO KEY UPDATE/);
+  assert.deepEqual(createTx[2].values, [
     "12",
     "technical",
     1,
     45,
     ["JavaScript", "testing"],
   ]);
+  assert.equal(createTx[3].sql, "COMMIT");
+  assert.deepEqual(releaseCalls, [undefined]);
 
   const patchResponse = await request("PATCH", "/api/events/12/rounds/technical", {
     token,
@@ -264,14 +283,16 @@ test("rounds can be listed, created, updated, and deleted with solver-compatible
   const updated = await patchResponse.json();
   assert.equal(patchResponse.status, 200);
   assert.equal(updated.round.durationMinutes, 45);
-  assert.match(queries[5].sql, /UPDATE event_rounds SET round_order = \$1, required_skills = \$2/);
-  assert.deepEqual(queries[5].values, [2, ["algorithms"], "12", "technical"]);
+  const patchQuery = queries.find((q) => q.sql.startsWith("UPDATE event_rounds"));
+  assert.match(patchQuery.sql, /UPDATE event_rounds SET round_order = \$1, required_skills = \$2/);
+  assert.deepEqual(patchQuery.values, [2, ["algorithms"], "12", "technical"]);
 
   const deleteResponse = await request("DELETE", "/api/events/12/rounds/technical", { token });
   const deleted = await deleteResponse.json();
   assert.equal(deleteResponse.status, 200);
   assert.equal(deleted.roundId, "technical");
-  assert.deepEqual(queries[7].values, ["12", "technical"]);
+  const deleteQuery = queries.find((q) => q.sql.startsWith("DELETE FROM event_rounds"));
+  assert.deepEqual(deleteQuery.values, ["12", "technical"]);
 });
 
 test("round validation rejects invalid IDs, ordering, duration, and skills", async () => {
@@ -317,7 +338,9 @@ test("another coordinator and nonexistent events cannot read or change configura
     assert.equal(response.status, 404);
     assert.equal(result.error.code, "EVENT_NOT_FOUND");
   }
-  assert.equal(queries.length, 6);
+  assert.equal(queries.filter((q) => q.sql.startsWith("SELECT id FROM events")).length, 6);
+  assert.ok(queries.filter((q) => q.sql === "ROLLBACK").length === 1);
+  assert.deepEqual(releaseCalls, [undefined]);
 });
 
 test("database uniqueness violations return conflict and internal details stay private", async () => {
@@ -342,4 +365,121 @@ test("database uniqueness violations return conflict and internal details stay p
   const failure = await failedRead.json();
   assert.equal(failedRead.status, 500);
   assert.equal(JSON.stringify(failure).includes("private database detail"), false);
+});
+
+test("round deletion FK violation accurately reports bookings or schedules reference it", async () => {
+  const token = tokenFor(4, "coordinator");
+  const prevQuery = pool.query;
+  try {
+    pool.query = async (sql, values) => {
+      if (sql.replace(/\s+/g, " ").trim().startsWith("DELETE FROM event_rounds")) {
+        throw Object.assign(new Error("fk violation"), { code: "23503" });
+      }
+      return prevQuery(sql, values);
+    };
+    const response = await request("DELETE", "/api/events/12/rounds/technical", { token });
+    const body = await response.json();
+    assert.equal(response.status, 409);
+    assert.equal(body.error.code, "ROUND_IN_USE");
+    assert.equal(
+      body.error.message,
+      "Interview round cannot be deleted while bookings or schedules reference it."
+    );
+  } finally {
+    pool.query = prevQuery;
+  }
+});
+
+test("round deletion 23001 restrict violation also reports bookings or schedules reference it", async () => {
+  const token = tokenFor(4, "coordinator");
+  const prevQuery = pool.query;
+  try {
+    pool.query = async (sql, values) => {
+      if (sql.replace(/\s+/g, " ").trim().startsWith("DELETE FROM event_rounds")) {
+        throw Object.assign(new Error("restrict violation"), { code: "23001" });
+      }
+      return prevQuery(sql, values);
+    };
+    const response = await request("DELETE", "/api/events/12/rounds/technical", { token });
+    const body = await response.json();
+    assert.equal(response.status, 409);
+    assert.equal(body.error.code, "ROUND_IN_USE");
+    assert.equal(
+      body.error.message,
+      "Interview round cannot be deleted while bookings or schedules reference it."
+    );
+  } finally {
+    pool.query = prevQuery;
+  }
+});
+
+test("createRound locks event FOR NO KEY UPDATE so concurrent publish cannot race with round insertion", async () => {
+  const timeline = [];
+  let releaseEventLock;
+  const eventLockHeld = new Promise((resolve) => {
+    releaseEventLock = resolve;
+  });
+  let notifyWaiting;
+  const roundWaitingForLock = new Promise((resolve) => {
+    notifyWaiting = resolve;
+  });
+
+  const prevConnect = pool.connect;
+  try {
+    pool.connect = async () => ({
+      query: async (sql, values = []) => {
+        const normalized = sql.replace(/\s+/g, " ").trim();
+        if (normalized === "BEGIN") {
+          timeline.push("round:BEGIN");
+          return { rows: [] };
+        }
+        if (normalized.includes("FROM events") && normalized.includes("FOR NO KEY UPDATE")) {
+          timeline.push("round:WAIT_EVENT_LOCK");
+          notifyWaiting();
+          await eventLockHeld;
+          timeline.push("round:ACQUIRED_EVENT_LOCK");
+          return { rows: [{ id: values[0] }] };
+        }
+        if (normalized.startsWith("INSERT INTO event_rounds")) {
+          timeline.push("round:INSERT");
+          return { rows: [roundRow] };
+        }
+        if (normalized === "COMMIT") {
+          timeline.push("round:COMMIT");
+          return { rows: [] };
+        }
+        throw new Error(`Unexpected query: ${normalized}`);
+      },
+      release: (err) => releaseCalls.push(err),
+    });
+
+    // Simulate an in-flight publish holding events(12) FOR NO KEY UPDATE.
+    timeline.push("publish:HOLD_EVENT_LOCK");
+    const createPromise = request("POST", "/api/events/12/rounds", {
+      token: tokenFor(4, "coordinator"),
+      body: { roundId: "new-round", order: 2, durationMinutes: 30 },
+    });
+
+    await roundWaitingForLock;
+    assert.equal(timeline.includes("round:INSERT"), false);
+
+    // Publish completes and releases the event lock.
+    timeline.push("publish:COMMIT");
+    releaseEventLock();
+
+    const response = await createPromise;
+    assert.equal(response.status, 201);
+    assert.deepEqual(timeline, [
+      "publish:HOLD_EVENT_LOCK",
+      "round:BEGIN",
+      "round:WAIT_EVENT_LOCK",
+      "publish:COMMIT",
+      "round:ACQUIRED_EVENT_LOCK",
+      "round:INSERT",
+      "round:COMMIT",
+    ]);
+    assert.deepEqual(releaseCalls, [undefined]);
+  } finally {
+    pool.connect = prevConnect;
+  }
 });

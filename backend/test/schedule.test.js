@@ -5,9 +5,11 @@ const express = require("express");
 const jwt = require("jsonwebtoken");
 const pool = require("../src/config/db");
 const scheduleRoutes = require("../src/routes/scheduleRoutes");
+const { loadSchedulingContext } = require("../src/services/schedulingDataService");
 
 const previousJwtSecret = process.env.JWT_SECRET;
 const originalQuery = pool.query;
+const originalConnect = pool.connect;
 const originalFetch = global.fetch;
 const testJwtSecret = "schedule-tests-only-secret";
 let server;
@@ -106,6 +108,125 @@ beforeEach(() => {
     rooms: [],
     noEvent: false,
     databaseFailure: false,
+    savedSchedules: [],
+    savedAssignments: [],
+    savedUnscheduled: [],
+  };
+
+  pool.connect = async () => {
+    let txSnapshot = null;
+    return {
+      query: async (sql, values = []) => {
+        const normalized = sql.replace(/\s+/g, " ").trim();
+        if (normalized === "BEGIN") {
+          txSnapshot = {
+            schedules: fixture.savedSchedules.map((r) => ({ ...r })),
+            assignments: fixture.savedAssignments.map((r) => ({ ...r })),
+            unscheduled: fixture.savedUnscheduled.map((r) => ({ ...r })),
+          };
+          return { rows: [] };
+        }
+        if (normalized === "COMMIT") {
+          txSnapshot = null;
+          return { rows: [] };
+        }
+        if (normalized === "ROLLBACK") {
+          if (txSnapshot) {
+            fixture.savedSchedules = txSnapshot.schedules;
+            fixture.savedAssignments = txSnapshot.assignments;
+            fixture.savedUnscheduled = txSnapshot.unscheduled;
+            txSnapshot = null;
+          }
+          return { rows: [] };
+        }
+        if (normalized.includes("FROM events") && normalized.includes("FOR NO KEY UPDATE")) {
+          return { rows: fixture.noEvent ? [] : [{ id: fixture.event.id }] };
+        }
+        if (normalized.includes("COALESCE(MAX(version), 0) + 1")) {
+          const versions = fixture.savedSchedules
+            .filter((s) => String(s.event_id) === String(values[0]))
+            .map((s) => s.version);
+          const nextVersion = versions.length === 0 ? 1 : Math.max(...versions) + 1;
+          return { rows: [{ next_version: nextVersion }] };
+        }
+        if (normalized.startsWith("INSERT INTO schedules")) {
+          const nowIso = new Date().toISOString();
+          const row = {
+            id: String(fixture.savedSchedules.length + 1),
+            event_id: String(values[0]),
+            created_by: Number(values[1]),
+            status: "draft",
+            solver_status: values[2],
+            message: values[3],
+            version: Number(values[4]),
+            published_at: null,
+            published_by: null,
+            created_at: nowIso,
+            updated_at: nowIso,
+          };
+          fixture.savedSchedules.push(row);
+          return { rows: [row] };
+        }
+        if (normalized.includes("FROM rooms") && normalized.includes("FOR SHARE")) {
+          const requestedIds = new Set((values[0] || []).map((id) => String(id)));
+          const rows = (fixture.rooms || [])
+            .filter((room) => requestedIds.has(String(room.id)))
+            .map((room) => ({ id: room.id }));
+          return { rows };
+        }
+        if (normalized.includes("FROM interviewer_availability") && normalized.includes("FOR SHARE")) {
+          const reqStart = Date.parse(values[1]);
+          const reqEnd = Date.parse(values[2]);
+          const matches = fixture.interviewerAvailability
+            .map((row, idx) => ({
+              id: row.id ?? String(100 + idx + 1),
+              interviewer_id: row.interviewer_id,
+              start_time: row.start_time,
+              end_time: row.end_time,
+            }))
+            .filter(
+              (row) =>
+                String(row.interviewer_id) === String(values[0]) &&
+                Date.parse(row.start_time) <= reqStart &&
+                Date.parse(row.end_time) >= reqEnd
+            );
+          return { rows: matches.map((m) => ({ id: m.id })) };
+        }
+        if (normalized.startsWith("INSERT INTO schedule_assignments")) {
+          const row = {
+            id: String(fixture.savedAssignments.length + 1),
+            schedule_id: String(values[0]),
+            event_id: String(values[1]),
+            round_id: values[2],
+            candidate_id: String(values[3]),
+            interviewer_id: String(values[4]),
+            availability_id: values[5] === null ? null : String(values[5]),
+            room_id: values[6] === null || values[6] === undefined ? null : String(values[6]),
+            start_time: values[7],
+            end_time: values[8],
+            created_at: new Date().toISOString(),
+          };
+          fixture.savedAssignments.push(row);
+          return { rows: [row] };
+        }
+        if (normalized.startsWith("INSERT INTO schedule_unscheduled")) {
+          const row = {
+            id: String(fixture.savedUnscheduled.length + 1),
+            schedule_id: String(values[0]),
+            event_id: String(values[1]),
+            candidate_id: String(values[2]),
+            round_id: values[3],
+            reason_code: values[4],
+            message: values[5],
+            created_at: new Date().toISOString(),
+          };
+          fixture.savedUnscheduled.push(row);
+          return { rows: [row] };
+        }
+        throw new Error(`Unexpected transaction query: ${normalized}`);
+      },
+      release: () => {},
+    };
   };
 
   pool.query = async (sql) => {
@@ -145,6 +266,7 @@ beforeEach(() => {
 
 after(async () => {
   pool.query = originalQuery;
+  pool.connect = originalConnect;
   global.fetch = originalFetch;
   if (previousJwtSecret === undefined) {
     delete process.env.JWT_SECRET;
@@ -395,4 +517,352 @@ test("sends rooms and busy times to solver and attaches roomName to response", a
   ]);
   assert.equal(result.schedule[0].roomId, "9");
   assert.equal(result.schedule[0].roomName, "Room Alpha");
+});
+
+test("zero-availability candidate is excluded from solver and merged back as NO_AVAILABILITY", async () => {
+  fixture.candidates = [
+    {
+      candidate_id: 21,
+      start_time: new Date("2027-01-04T09:00:00Z"),
+      end_time: new Date("2027-01-04T12:00:00Z"),
+    },
+    {
+      candidate_id: 22,
+      start_time: null,
+      end_time: null,
+    },
+  ];
+  mockSolver(validSolverResponse({ candidateId: "21" }));
+
+  const response = await request("POST", "/api/schedules/generate", {
+    token: tokenFor(1, "coordinator"),
+    body: { eventId: "5" },
+  });
+  const result = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.deepEqual(
+    capturedSolverRequest.candidates.map((c) => c.candidateId),
+    ["21"]
+  );
+  assert.equal(result.status, "partial");
+  assert.equal(result.message, "A partial schedule was generated.");
+  assert.equal(result.schedule.length, 1);
+  assert.equal(result.schedule[0].candidateId, "21");
+  assert.equal(result.unscheduled.length, 1);
+  assert.equal(result.unscheduled[0].candidateId, "22");
+  assert.equal(result.unscheduled[0].roundId, "screen");
+  assert.equal(result.unscheduled[0].reasonCode, "NO_AVAILABILITY");
+  assert.deepEqual(result.errors, []);
+});
+
+test("excluded candidate merges cleanly across multiple rounds while preserving solver reason codes", async () => {
+  fixture.rounds = [
+    { round_id: "screen", round_order: 1, duration_minutes: 30, required_skills: ["JavaScript"] },
+    { round_id: "panel", round_order: 2, duration_minutes: 30, required_skills: ["System Design"] },
+  ];
+  fixture.candidates = [
+    {
+      candidate_id: 21,
+      start_time: new Date("2027-01-04T09:00:00Z"),
+      end_time: new Date("2027-01-04T12:00:00Z"),
+    },
+    {
+      candidate_id: 22,
+      start_time: null,
+      end_time: null,
+    },
+  ];
+  mockSolver({
+    status: "partial",
+    message: "A partial schedule was generated.",
+    schedule: [{
+      candidateId: "21",
+      interviewerId: "31",
+      roundId: "screen",
+      startTime: "2027-01-04T09:00:00Z",
+      endTime: "2027-01-04T09:30:00Z",
+    }],
+    unscheduled: [{
+      candidateId: "21",
+      roundId: "panel",
+      reasonCode: "NO_COMPATIBLE_ASSIGNMENT",
+      message: "No qualified interviewer and valid time satisfy availability, working hours, and breaks.",
+    }],
+    errors: [],
+  });
+
+  const response = await request("POST", "/api/schedules/generate", {
+    token: tokenFor(1, "coordinator"),
+    body: { eventId: "5" },
+  });
+  const result = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(result.status, "partial");
+  assert.equal(result.schedule.length, 1);
+  assert.equal(result.unscheduled.length, 3);
+
+  const pairs = [
+    ...result.schedule.map((item) => `${item.candidateId}:${item.roundId}`),
+    ...result.unscheduled.map((item) => `${item.candidateId}:${item.roundId}`),
+  ];
+  assert.equal(new Set(pairs).size, 4);
+  assert.deepEqual(
+    pairs.sort(),
+    ["21:panel", "21:screen", "22:panel", "22:screen"]
+  );
+
+  const byKey = new Map(
+    result.unscheduled.map((item) => [`${item.candidateId}:${item.roundId}`, item.reasonCode])
+  );
+  assert.equal(byKey.get("21:panel"), "NO_COMPATIBLE_ASSIGNMENT");
+  assert.equal(byKey.get("22:screen"), "NO_AVAILABILITY");
+  assert.equal(byKey.get("22:panel"), "NO_AVAILABILITY");
+});
+
+test("all candidates with zero availability skip the solver and return unschedulable", async () => {
+  fixture.rounds = [
+    { round_id: "screen", round_order: 1, duration_minutes: 30, required_skills: ["JavaScript"] },
+    { round_id: "panel", round_order: 2, duration_minutes: 30, required_skills: ["JavaScript"] },
+  ];
+  fixture.candidates = [
+    { candidate_id: 21, start_time: null, end_time: null },
+    { candidate_id: 22, start_time: null, end_time: null },
+  ];
+
+  // global.fetch throws if called (set in beforeEach)
+  const response = await request("POST", "/api/schedules/generate", {
+    token: tokenFor(1, "coordinator"),
+    body: { eventId: "5" },
+  });
+  const result = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(result.status, "unschedulable");
+  assert.equal(result.message, "No required interviews could be scheduled.");
+  assert.deepEqual(result.schedule, []);
+  assert.deepEqual(result.errors, []);
+  assert.equal(result.unscheduled.length, 4);
+  assert.ok(result.unscheduled.every((item) => item.reasonCode === "NO_AVAILABILITY"));
+  assert.deepEqual(
+    result.unscheduled.map((item) => `${item.candidateId}:${item.roundId}`).sort(),
+    ["21:panel", "21:screen", "22:panel", "22:screen"]
+  );
+});
+
+test("solver returning an excluded candidate is rejected with 502 before merging", async () => {
+  fixture.candidates = [
+    {
+      candidate_id: 21,
+      start_time: new Date("2027-01-04T09:00:00Z"),
+      end_time: new Date("2027-01-04T12:00:00Z"),
+    },
+    { candidate_id: 22, start_time: null, end_time: null },
+  ];
+  mockSolver(validSolverResponse({ candidateId: "22" }));
+
+  const response = await request("POST", "/api/schedules/generate", {
+    token: tokenFor(1, "coordinator"),
+    body: { eventId: "5" },
+  });
+  const result = await response.json();
+
+  assert.equal(response.status, 502);
+  assert.equal(result.errors[0].code, "INVALID_SOLVER_ASSIGNMENT");
+});
+
+test("solver error response is not merged with excluded candidates", async () => {
+  fixture.candidates = [
+    {
+      candidate_id: 21,
+      start_time: new Date("2027-01-04T09:00:00Z"),
+      end_time: new Date("2027-01-04T12:00:00Z"),
+    },
+    { candidate_id: 22, start_time: null, end_time: null },
+  ];
+  mockSolver(
+    {
+      status: "error",
+      message: "Solver failed.",
+      schedule: [],
+      unscheduled: [],
+      errors: [{ code: "SOLVER_FAILURE", message: "failed" }],
+    },
+    { ok: true, status: 200 }
+  );
+
+  const response = await request("POST", "/api/schedules/generate", {
+    token: tokenFor(1, "coordinator"),
+    body: { eventId: "5" },
+  });
+  const result = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(result.status, "error");
+  assert.deepEqual(result.unscheduled, []);
+  assert.equal(result.errors[0].code, "SOLVER_FAILURE");
+});
+
+test("zero usable interviewers after bookings returns 200 unschedulable when configuration exists", async () => {
+  fixture.candidates = [
+    {
+      candidate_id: 21,
+      start_time: new Date("2027-01-04T09:00:00Z"),
+      end_time: new Date("2027-01-04T12:00:00Z"),
+    },
+    { candidate_id: 22, start_time: null, end_time: null },
+  ];
+  fixture.conflicts = [{
+    candidate_id: 99,
+    interviewer_id: 31,
+    start_time: new Date("2027-01-04T09:00:00Z"),
+    end_time: new Date("2027-01-04T12:00:00Z"),
+  }];
+
+  // global.fetch throws if called (set in beforeEach)
+  const response = await request("POST", "/api/schedules/generate", {
+    token: tokenFor(1, "coordinator"),
+    body: { eventId: "5" },
+  });
+  const result = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(result.status, "unschedulable");
+  assert.deepEqual(result.schedule, []);
+  assert.deepEqual(result.errors, []);
+  const byCandidate = new Map(
+    result.unscheduled.map((item) => [`${item.candidateId}:${item.roundId}`, item.reasonCode])
+  );
+  assert.equal(byCandidate.get("21:screen"), "NO_COMPATIBLE_ASSIGNMENT");
+  assert.equal(byCandidate.get("22:screen"), "NO_AVAILABILITY");
+});
+
+test("missing interviewer configuration still returns 409 MISSING_SCHEDULING_DATA", async () => {
+  fixture.interviewers = [];
+  const response = await request("POST", "/api/schedules/generate", {
+    token: tokenFor(1, "coordinator"),
+    body: { eventId: "5" },
+  });
+  const result = await response.json();
+  assert.equal(response.status, 409);
+  assert.equal(result.errors[0].code, "MISSING_SCHEDULING_DATA");
+  assert.equal(result.errors[0].path, "interviewers");
+});
+
+test("past candidate availability is excluded while future availability remains schedulable", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2027-01-04T10:00:00.000Z") });
+  fixture.candidates = [
+    {
+      candidate_id: 21,
+      start_time: new Date("2027-01-04T09:00:00Z"),
+      end_time: new Date("2027-01-04T10:00:00Z"),
+    },
+    {
+      candidate_id: 22,
+      start_time: new Date("2027-01-04T10:30:00Z"),
+      end_time: new Date("2027-01-04T12:00:00Z"),
+    },
+  ];
+  mockSolver(validSolverResponse({
+    candidateId: "22",
+    startTime: "2027-01-04T10:30:00Z",
+    endTime: "2027-01-04T11:00:00Z",
+  }));
+
+  const response = await request("POST", "/api/schedules/generate", {
+    token: tokenFor(1, "coordinator"),
+    body: { eventId: "5" },
+  });
+  const result = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(result.status, "partial");
+  assert.deepEqual(
+    capturedSolverRequest.candidates.map((c) => c.candidateId),
+    ["22"]
+  );
+  assert.deepEqual(capturedSolverRequest.candidates[0].availabilityIntervals, [
+    { startTime: "2027-01-04T10:30:00.000Z", endTime: "2027-01-04T12:00:00.000Z" },
+  ]);
+  assert.equal(result.unscheduled[0].candidateId, "21");
+  assert.equal(result.unscheduled[0].reasonCode, "NO_AVAILABILITY");
+});
+
+test("availability crossing now enforces strict future start on exact five-minute boundary", async () => {
+  const context = await loadSchedulingContext(pool, "5", "1", {
+    now: new Date("2027-01-04T09:00:00.000Z"),
+  });
+
+  assert.deepEqual(context.eligibleCandidates[0].availabilityIntervals, [
+    { startTime: "2027-01-04T09:00:00.001Z", endTime: "2027-01-04T12:00:00.000Z" },
+  ]);
+  assert.deepEqual(context.eligibleInterviewers[0].availabilityIntervals, [
+    { startTime: "2027-01-04T09:00:00.001Z", endTime: "2027-01-04T12:00:00.000Z" },
+  ]);
+});
+
+test("booking buffer crossing now is preserved before clipping to future", async () => {
+  fixture.event.candidate_buffer_minutes = 15;
+  fixture.event.interviewer_buffer_minutes = 10;
+  fixture.conflicts = [{
+    candidate_id: 21,
+    interviewer_id: 31,
+    start_time: new Date("2027-01-04T09:00:00Z"),
+    end_time: new Date("2027-01-04T09:30:00Z"),
+  }];
+
+  const context = await loadSchedulingContext(pool, "5", "1", {
+    now: new Date("2027-01-04T09:40:00.000Z"),
+  });
+
+  // Candidate blocked through 09:45:00Z (15m buffer); interviewer blocked through 09:40:00Z (clipped to 09:40:00.001Z).
+  assert.deepEqual(context.eligibleCandidates[0].availabilityIntervals, [
+    { startTime: "2027-01-04T09:45:00.000Z", endTime: "2027-01-04T12:00:00.000Z" },
+  ]);
+  assert.deepEqual(context.eligibleInterviewers[0].availabilityIntervals, [
+    { startTime: "2027-01-04T09:40:00.001Z", endTime: "2027-01-04T12:00:00.000Z" },
+  ]);
+});
+
+test("timezone-aware timestamps are clipped consistently using UTC instants", async () => {
+  const context = await loadSchedulingContext(pool, "5", "1", {
+    now: "2027-01-04T15:00:00+05:30", // 09:30:00Z
+  });
+
+  assert.equal(context.now, "2027-01-04T09:30:00.000Z");
+  assert.deepEqual(context.eligibleCandidates[0].availabilityIntervals, [
+    { startTime: "2027-01-04T09:30:00.001Z", endTime: "2027-01-04T12:00:00.000Z" },
+  ]);
+});
+
+test("all-past interviewer availability returns 200 unschedulable when configuration exists", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2027-01-04T10:30:00.000Z") });
+  fixture.interviewerAvailability = [
+    {
+      interviewer_id: 31,
+      start_time: new Date("2027-01-04T09:00:00Z"),
+      end_time: new Date("2027-01-04T10:00:00Z"),
+    },
+  ];
+  fixture.candidates = [
+    {
+      candidate_id: 21,
+      start_time: new Date("2027-01-04T10:30:00Z"),
+      end_time: new Date("2027-01-04T12:00:00Z"),
+    },
+  ];
+
+  // global.fetch throws if called (set in beforeEach)
+  const response = await request("POST", "/api/schedules/generate", {
+    token: tokenFor(1, "coordinator"),
+    body: { eventId: "5" },
+  });
+  const result = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(result.status, "unschedulable");
+  assert.equal(result.unscheduled.length, 1);
+  assert.equal(result.unscheduled[0].candidateId, "21");
+  assert.equal(result.unscheduled[0].reasonCode, "NO_COMPATIBLE_ASSIGNMENT");
 });

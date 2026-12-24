@@ -4,6 +4,9 @@ const {
   clipIntervals,
   intervalsOverlap,
   mergeIntervals,
+  parseTimestampMicros,
+  roundIntervalInwardToMs,
+  roundIntervalOutwardToMs,
   subtractAvailabilityWindows,
   subtractIntervals,
 } = require("../src/utils/intervals");
@@ -118,4 +121,57 @@ test("subtractAvailabilityWindows splits windows, clips, and filters by minDurat
     { availabilityId: "55", startTime: t("09:00"), endTime: t("09:30") },
     { availabilityId: "55", startTime: t("11:00"), endTime: t("12:00") },
   ]);
+});
+
+test("parseTimestampMicros handles PostgreSQL text offsets and rejects invalid dates", () => {
+  const pgUtc = parseTimestampMicros("2027-01-04 09:00:00.0005+00");
+  const isoIst = parseTimestampMicros("2027-01-04T14:30:00.000500+05:30");
+  assert.equal(pgUtc, isoIst);
+  assert.equal(parseTimestampMicros("2027-02-30 09:00:00+00"), null);
+  assert.equal(parseTimestampMicros("not-a-timestamp"), null);
+});
+
+test("roundIntervalInwardToMs shrinks availability inward and drops sub-millisecond ranges", () => {
+  assert.deepEqual(
+    roundIntervalInwardToMs(
+      "2027-01-04 09:00:00.0005+00",
+      "2027-01-04 12:00:00.0008+00"
+    ),
+    {
+      startTime: "2027-01-04T09:00:00.001Z",
+      endTime: "2027-01-04T12:00:00.000Z",
+    }
+  );
+  // Exact whole-millisecond bounds stay unchanged.
+  assert.deepEqual(
+    roundIntervalInwardToMs(
+      "2027-01-04 09:00:00.123+00",
+      "2027-01-04 09:30:00.456+00"
+    ),
+    {
+      startTime: "2027-01-04T09:00:00.123Z",
+      endTime: "2027-01-04T09:30:00.456Z",
+    }
+  );
+  // Entirely sub-millisecond interval shrinks to empty and is dropped.
+  assert.equal(
+    roundIntervalInwardToMs(
+      "2027-01-04 09:00:00.0001+00",
+      "2027-01-04 09:00:00.0009+00"
+    ),
+    null
+  );
+});
+
+test("roundIntervalOutwardToMs expands blocked conflicts outward to preserve overlap protection", () => {
+  assert.deepEqual(
+    roundIntervalOutwardToMs(
+      "2027-01-04 09:30:00.0005+00",
+      "2027-01-04 10:00:00.0001+00"
+    ),
+    {
+      startTime: "2027-01-04T09:30:00.000Z",
+      endTime: "2027-01-04T10:00:00.001Z",
+    }
+  );
 });

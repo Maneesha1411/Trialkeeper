@@ -28,6 +28,10 @@ const {
   getEventSlots,
 } = require("../controllers/candidateAvailabilityController");
 const { listEventBookings } = require("../controllers/bookingController");
+const {
+  getLatestDraftSchedule,
+  listEventSchedules,
+} = require("../controllers/scheduleController");
 
 const router = express.Router();
 
@@ -79,6 +83,16 @@ router.get(
   "/:id/bookings",
   authorizeRoles("coordinator"),
   listEventBookings
+);
+router.get(
+  "/:id/schedules/latest",
+  authorizeRoles("coordinator"),
+  getLatestDraftSchedule
+);
+router.get(
+  "/:id/schedules",
+  authorizeRoles("coordinator"),
+  listEventSchedules
 );
 router.get("/:id", getEventById);
 router.post("/", authorizeRoles("coordinator"), createEvent);
