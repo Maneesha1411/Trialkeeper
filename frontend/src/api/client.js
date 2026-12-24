@@ -1,8 +1,8 @@
 const API_BASE_URL = (
-  import.meta.env.VITE_API_URL || "http://localhost:5000"
+  import.meta.env?.VITE_API_URL || "http://localhost:5000"
 ).replace(/\/+$/, "");
 
-export const USE_MOCKS = import.meta.env.VITE_USE_MOCKS === "true";
+export const USE_MOCKS = import.meta.env?.VITE_USE_MOCKS === "true";
 
 let getTokenFn = () => null;
 let onUnauthorizedFn = () => {};
@@ -15,13 +15,20 @@ export function configureApiAuth({ getToken, onUnauthorized }) {
 export class ApiError extends Error {
   constructor(
     message,
-    { status = null, code = null, path = null, isNetworkError = false } = {}
+    {
+      status = null,
+      code = null,
+      path = null,
+      conflicts = [],
+      isNetworkError = false,
+    } = {}
   ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
     this.path = path;
+    this.conflicts = Array.isArray(conflicts) ? conflicts : [];
     this.isNetworkError = isNetworkError;
   }
 }
@@ -139,6 +146,76 @@ export function normalizeEvent(event) {
   };
 }
 
+export function normalizeScheduleMetadata(schedule) {
+  if (!schedule) return null;
+  const id = schedule.id ?? schedule.scheduleId;
+  return {
+    id: id !== undefined && id !== null ? String(id) : null,
+    scheduleId: id !== undefined && id !== null ? String(id) : null,
+    eventId:
+      schedule.eventId !== undefined && schedule.eventId !== null
+        ? String(schedule.eventId)
+        : null,
+    version: Number(schedule.version ?? 1),
+    draftStatus: schedule.status ?? schedule.draftStatus ?? "draft",
+    solverStatus: schedule.solverStatus ?? schedule.status ?? "success",
+    message: schedule.message ?? "",
+    createdBy: schedule.createdBy ?? null,
+    publishedBy: schedule.publishedBy ?? null,
+    publishedAt: schedule.publishedAt ?? null,
+    createdAt: schedule.createdAt ?? null,
+    updatedAt: schedule.updatedAt ?? null,
+  };
+}
+
+export function normalizeScheduleDraft(raw) {
+  if (!raw) return null;
+  // Handle both POST /api/schedules/generate (top-level schedule/unscheduled)
+  // and GET /api/schedules/:id | /latest (schedule.assignments/unscheduled).
+  const isGenerateShape =
+    Array.isArray(raw.schedule) || raw.scheduleId !== undefined;
+  const id = isGenerateShape ? raw.scheduleId : raw.id;
+  const assignments = isGenerateShape
+    ? raw.schedule || []
+    : raw.assignments || [];
+  const draftStatus = isGenerateShape
+    ? raw.draftStatus ?? "draft"
+    : raw.status ?? "draft";
+  const solverStatus = isGenerateShape
+    ? raw.status ?? "success"
+    : raw.solverStatus ?? "success";
+
+  return {
+    id: id !== undefined && id !== null ? String(id) : null,
+    scheduleId: id !== undefined && id !== null ? String(id) : null,
+    eventId:
+      raw.eventId !== undefined && raw.eventId !== null
+        ? String(raw.eventId)
+        : null,
+    version: Number(raw.version ?? 1),
+    draftStatus,
+    status: solverStatus,
+    solverStatus,
+    message: raw.message ?? "",
+    schedule: assignments.map((item) => ({
+      ...item,
+      candidateId: String(item.candidateId),
+      interviewerId: String(item.interviewerId),
+      roomId:
+        item.roomId !== undefined && item.roomId !== null
+          ? String(item.roomId)
+          : null,
+      roomName: item.roomName ?? null,
+    })),
+    unscheduled: Array.isArray(raw.unscheduled) ? raw.unscheduled : [],
+    errors: Array.isArray(raw.errors) ? raw.errors : [],
+    publishedBy: raw.publishedBy ?? null,
+    publishedAt: raw.publishedAt ?? null,
+    createdAt: raw.createdAt ?? null,
+    updatedAt: raw.updatedAt ?? null,
+  };
+}
+
 async function request(
   path,
   { method = "GET", body, auth = true, notFoundFallback = "" } = {}
@@ -192,6 +269,9 @@ async function request(
         : null;
     const code = firstError?.code ?? data?.error?.code ?? null;
     const errorPath = firstError?.path ?? data?.error?.path ?? null;
+    const conflicts = Array.isArray(data?.error?.conflicts)
+      ? data.error.conflicts
+      : [];
 
     // Log out and redirect on 401 only for authenticated requests,
     // never for wrong-password attempts on /api/auth/login.
@@ -203,6 +283,7 @@ async function request(
       status: response.status,
       code,
       path: errorPath,
+      conflicts,
     });
   }
 
@@ -409,10 +490,73 @@ export const api = {
   },
 
   async generateSchedule(eventId) {
-    return request("/api/schedules/generate", {
+    const data = await request("/api/schedules/generate", {
       method: "POST",
-      body: { eventId },
+      body: { eventId: String(eventId) },
     });
+    return normalizeScheduleDraft(data);
+  },
+
+  async getLatestDraftSchedule(eventId) {
+    try {
+      const data = await request(
+        `/api/events/${encodeURIComponent(eventId)}/schedules/latest`,
+        { method: "GET" }
+      );
+      return {
+        schedule: normalizeScheduleDraft(data.schedule),
+      };
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404 && err.code === "DRAFT_NOT_FOUND") {
+        return { schedule: null };
+      }
+      throw err;
+    }
+  },
+
+  async getEventSchedules(eventId) {
+    const data = await request(
+      `/api/events/${encodeURIComponent(eventId)}/schedules`,
+      { method: "GET" }
+    );
+    return {
+      schedules: Array.isArray(data.schedules)
+        ? data.schedules.map(normalizeScheduleMetadata)
+        : [],
+    };
+  },
+
+  async getScheduleById(scheduleId) {
+    const data = await request(
+      `/api/schedules/${encodeURIComponent(scheduleId)}`,
+      { method: "GET" }
+    );
+    return {
+      schedule: normalizeScheduleDraft(data.schedule),
+    };
+  },
+
+  async discardSchedule(scheduleId) {
+    const data = await request(
+      `/api/schedules/${encodeURIComponent(scheduleId)}`,
+      { method: "DELETE" }
+    );
+    return {
+      message: data.message,
+      schedule: normalizeScheduleMetadata(data.schedule),
+    };
+  },
+
+  async publishSchedule(scheduleId) {
+    const data = await request(
+      `/api/schedules/${encodeURIComponent(scheduleId)}/publish`,
+      { method: "POST" }
+    );
+    return {
+      message: data.message,
+      schedule: normalizeScheduleMetadata(data.schedule),
+      bookings: Array.isArray(data.bookings) ? data.bookings : [],
+    };
   },
 
   async getCandidateAvailability(eventId) {

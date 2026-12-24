@@ -10,7 +10,7 @@ import {
   createInitialRounds,
   createInitialWorkingHours,
   DEMO_USERS,
-} from "./mockData";
+} from "./mockData.js";
 
 const STORAGE_KEY = "trialkeeper_mock_users";
 const AVAILABILITY_STORAGE_KEY = "trialkeeper_mock_availability";
@@ -25,6 +25,7 @@ const EVENTS_STORAGE_KEY = "trialkeeper_mock_events";
 const WORKING_HOURS_STORAGE_KEY = "trialkeeper_mock_working_hours";
 const ROUNDS_STORAGE_KEY = "trialkeeper_mock_rounds";
 const ENROLLMENTS_STORAGE_KEY = "trialkeeper_mock_enrollments";
+const SCHEDULES_STORAGE_KEY = "trialkeeper_mock_schedules";
 
 function loadUsers() {
   try {
@@ -1908,9 +1909,27 @@ export async function handleMockRequest(path, options = {}) {
       return d.toISOString();
     };
 
+    const rooms = loadCollection(ROOMS_STORAGE_KEY, createInitialRooms);
+    const existingBookings = loadCollection(
+      BOOKINGS_STORAGE_KEY,
+      createInitialBookings
+    );
+    const defaultRoom = rooms[0] || { id: "1", name: "Room A - Cedar" };
+    const secondRoom = rooms[1] || defaultRoom;
+
     const allPairs = [];
     enrollments.forEach((en, candIdx) => {
       rounds.forEach((round, roundIdx) => {
+        const alreadyBooked = existingBookings.some(
+          (b) =>
+            b.status === "confirmed" &&
+            String(b.eventId) === eventId &&
+            String(b.candidateId) === String(en.candidateId) &&
+            b.roundId === round.roundId
+        );
+        if (alreadyBooked) {
+          return;
+        }
         const startHour = 4 + roundIdx * 2;
         const startMin = candIdx * 15;
         const startIso = makeTimestamp(
@@ -1921,31 +1940,96 @@ export async function handleMockRequest(path, options = {}) {
         const endIso = new Date(
           Date.parse(startIso) + round.durationMinutes * 60000
         ).toISOString();
+        const chosenRoom = roundIdx % 2 === 0 ? defaultRoom : secondRoom;
         allPairs.push({
           candidateId: String(en.candidateId),
           roundId: round.roundId,
           interviewerId: "2",
-          roomName: roundIdx % 2 === 0 ? "Room A - Cedar" : "Room B - Maple",
+          roomId: String(chosenRoom.id),
+          roomName: chosenRoom.name,
           startTime: startIso,
           endTime: endIso,
         });
       });
     });
 
-    if (scenario === "unschedulable") {
-      return jsonResponse(200, {
-        status: "unschedulable",
-        message: "No interviews could be scheduled with the current availability.",
-        schedule: [],
-        unscheduled: allPairs.map((item) => ({
-          candidateId: item.candidateId,
+    const persistMockDraft = (payload) => {
+      const schedules = loadCollection(SCHEDULES_STORAGE_KEY, () => []);
+      const nextId = String(
+        schedules.reduce((max, s) => Math.max(max, Number(s.id || 0)), 0) + 1
+      );
+      const nextVersion =
+        schedules
+          .filter((s) => String(s.eventId) === eventId)
+          .reduce((max, s) => Math.max(max, Number(s.version || 0)), 0) + 1;
+      const nowIso = new Date().toISOString();
+      const record = {
+        id: nextId,
+        eventId,
+        version: nextVersion,
+        status: "draft",
+        solverStatus: payload.status,
+        message: payload.message,
+        createdBy: decoded.userId,
+        publishedBy: null,
+        publishedAt: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        assignments: payload.schedule.map((item, idx) => ({
+          id: `${nextId}-${idx + 1}`,
+          scheduleId: nextId,
+          eventId,
           roundId: item.roundId,
-          reasonCode: "NO_INTERVIEWER_CAPACITY",
-          message:
-            "No interviewer with the required skills is available during working hours.",
+          candidateId: String(item.candidateId),
+          interviewerId: String(item.interviewerId),
+          availabilityId: "1",
+          roomId: item.roomId ?? null,
+          roomName: item.roomName ?? null,
+          startTime: item.startTime,
+          endTime: item.endTime,
+          createdAt: nowIso,
         })),
-        errors: [],
-      });
+        unscheduled: payload.unscheduled.map((item, idx) => ({
+          id: `${nextId}-u-${idx + 1}`,
+          scheduleId: nextId,
+          eventId,
+          candidateId: String(item.candidateId),
+          roundId: item.roundId,
+          reasonCode: item.reasonCode,
+          message: item.message,
+          createdAt: nowIso,
+        })),
+      };
+      schedules.push(record);
+      saveCollection(SCHEDULES_STORAGE_KEY, schedules);
+      return {
+        ...payload,
+        scheduleId: record.id,
+        eventId: record.eventId,
+        version: record.version,
+        draftStatus: "draft",
+        createdAt: record.createdAt,
+        updatedAt: record.updatedAt,
+      };
+    };
+
+    if (scenario === "unschedulable") {
+      return jsonResponse(
+        200,
+        persistMockDraft({
+          status: "unschedulable",
+          message: "No interviews could be scheduled with the current availability.",
+          schedule: [],
+          unscheduled: allPairs.map((item) => ({
+            candidateId: item.candidateId,
+            roundId: item.roundId,
+            reasonCode: "NO_INTERVIEWER_CAPACITY",
+            message:
+              "No interviewer with the required skills is available during working hours.",
+          })),
+          errors: [],
+        })
+      );
     }
 
     if (scenario === "partial") {
@@ -1960,28 +2044,370 @@ export async function handleMockRequest(path, options = {}) {
               },
             ];
 
-      return jsonResponse(200, {
-        status: "partial",
-        message:
-          "Generated a partial schedule; some interviews could not be scheduled.",
-        schedule: allPairs.length > 1 ? scheduled : [],
-        unscheduled: leftover.map((item) => ({
-          candidateId: item.candidateId,
-          roundId: item.roundId,
-          reasonCode: "NO_MATCHING_SLOT",
+      return jsonResponse(
+        200,
+        persistMockDraft({
+          status: "partial",
           message:
-            "No overlapping candidate and interviewer availability was found.",
-        })),
+            "Generated a partial schedule; some interviews could not be scheduled.",
+          schedule: allPairs.length > 1 ? scheduled : [],
+          unscheduled: leftover.map((item) => ({
+            candidateId: item.candidateId,
+            roundId: item.roundId,
+            reasonCode: "NO_MATCHING_SLOT",
+            message:
+              "No overlapping candidate and interviewer availability was found.",
+          })),
+          errors: [],
+        })
+      );
+    }
+
+    return jsonResponse(
+      200,
+      persistMockDraft({
+        status: "success",
+        message: "Schedule generated successfully.",
+        schedule: allPairs,
+        unscheduled: [],
         errors: [],
+      })
+    );
+  }
+
+  const eventLatestMatch = /^\/api\/events\/([^/]+)\/schedules\/latest$/.exec(
+    pathname
+  );
+  const eventSchedulesMatch = /^\/api\/events\/([^/]+)\/schedules$/.exec(
+    pathname
+  );
+  const scheduleByIdMatch = /^\/api\/schedules\/([^/]+)$/.exec(pathname);
+  const schedulePublishMatch = /^\/api\/schedules\/([^/]+)\/publish$/.exec(
+    pathname
+  );
+
+  if (
+    (eventLatestMatch && method === "GET") ||
+    (eventSchedulesMatch && method === "GET") ||
+    (scheduleByIdMatch && (method === "GET" || method === "DELETE")) ||
+    (schedulePublishMatch && method === "POST")
+  ) {
+    const authHeader = headers.Authorization || headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return jsonResponse(401, {
+        message: "Access denied. Please provide a valid token.",
+      });
+    }
+    const decoded = parseMockToken(authHeader);
+    if (!decoded) {
+      return jsonResponse(401, { message: "Invalid or expired token." });
+    }
+    if (decoded.role !== "coordinator") {
+      return jsonResponse(403, {
+        message: "You do not have permission to access this resource.",
       });
     }
 
+    const events = loadCollection(EVENTS_STORAGE_KEY, createInitialEvents);
+    const schedules = loadCollection(SCHEDULES_STORAGE_KEY, () => []);
+
+    if (eventLatestMatch || eventSchedulesMatch) {
+      const targetEventId = decodeURIComponent(
+        (eventLatestMatch || eventSchedulesMatch)[1]
+      );
+      if (!/^[1-9]\d{0,18}$/.test(targetEventId)) {
+        return jsonResponse(400, {
+          error: {
+            code: "INVALID_EVENT_ID",
+            message: "Event id must be a positive integer.",
+          },
+        });
+      }
+      const ev = events.find(
+        (e) =>
+          String(e.id) === targetEventId &&
+          Number(e.coordinatorId) === Number(decoded.userId)
+      );
+      if (!ev) {
+        return jsonResponse(404, {
+          error: { code: "EVENT_NOT_FOUND", message: "Event not found." },
+        });
+      }
+
+      if (eventLatestMatch) {
+        const drafts = schedules
+          .filter(
+            (s) => String(s.eventId) === targetEventId && s.status === "draft"
+          )
+          .sort((a, b) => Number(b.version) - Number(a.version));
+        if (drafts.length === 0) {
+          return jsonResponse(404, {
+            error: {
+              code: "DRAFT_NOT_FOUND",
+              message: "No draft schedule found for this event.",
+            },
+          });
+        }
+        return jsonResponse(200, { schedule: drafts[0] });
+      }
+
+      const history = schedules
+        .filter((s) => String(s.eventId) === targetEventId)
+        .sort((a, b) => Number(b.version) - Number(a.version))
+        .map(({ assignments: _a, unscheduled: _u, ...meta }) => meta);
+      return jsonResponse(200, { schedules: history });
+    }
+
+    const targetScheduleId = decodeURIComponent(
+      (scheduleByIdMatch || schedulePublishMatch)[1]
+    );
+    if (!/^[1-9]\d{0,18}$/.test(targetScheduleId)) {
+      return jsonResponse(400, {
+        error: {
+          code: "INVALID_SCHEDULE_ID",
+          message: "Schedule id must be a positive integer.",
+        },
+      });
+    }
+    const idx = schedules.findIndex((s) => String(s.id) === targetScheduleId);
+    const found = idx >= 0 ? schedules[idx] : null;
+    const owningEvent = found
+      ? events.find(
+          (e) =>
+            String(e.id) === String(found.eventId) &&
+            Number(e.coordinatorId) === Number(decoded.userId)
+        )
+      : null;
+
+    if (!found || !owningEvent) {
+      return jsonResponse(404, {
+        error: { code: "SCHEDULE_NOT_FOUND", message: "Schedule not found." },
+      });
+    }
+
+    if (scheduleByIdMatch && method === "GET") {
+      return jsonResponse(200, { schedule: found });
+    }
+
+    if (scheduleByIdMatch && method === "DELETE") {
+      if (found.status !== "draft") {
+        return jsonResponse(409, {
+          error: {
+            code: "SCHEDULE_NOT_DISCARDABLE",
+            message: `Only draft schedules can be discarded (current status: ${found.status}).`,
+          },
+        });
+      }
+      const nowIso = new Date().toISOString();
+      const updated = {
+        ...found,
+        status: "discarded",
+        updatedAt: nowIso,
+      };
+      schedules[idx] = updated;
+      saveCollection(SCHEDULES_STORAGE_KEY, schedules);
+      const { assignments: _a, unscheduled: _u, ...meta } = updated;
+      return jsonResponse(200, {
+        message: "Schedule draft discarded successfully.",
+        schedule: meta,
+      });
+    }
+
+    // POST /api/schedules/:scheduleId/publish
+    if (
+      body !== undefined &&
+      (body === null ||
+        typeof body !== "object" ||
+        Array.isArray(body) ||
+        Object.keys(body).length > 0)
+    ) {
+      return jsonResponse(400, {
+        error: {
+          code: "INVALID_REQUEST",
+          message: "Publish request body must be empty.",
+        },
+      });
+    }
+
+    if (!owningEvent.isActive) {
+      return jsonResponse(409, {
+        error: {
+          code: "EVENT_INACTIVE",
+          message: "Inactive events cannot publish schedules.",
+        },
+      });
+    }
+    if (found.status === "published") {
+      return jsonResponse(409, {
+        error: {
+          code: "SCHEDULE_ALREADY_PUBLISHED",
+          message: "This schedule has already been published.",
+        },
+      });
+    }
+    if (found.status !== "draft") {
+      return jsonResponse(409, {
+        error: {
+          code: "SCHEDULE_NOT_PUBLISHABLE",
+          message: `Only draft schedules can be published (current status: ${found.status}).`,
+        },
+      });
+    }
+    if (!Array.isArray(found.assignments) || found.assignments.length === 0) {
+      return jsonResponse(409, {
+        error: {
+          code: "SCHEDULE_EMPTY",
+          message: "A schedule with no assignments cannot be published.",
+        },
+      });
+    }
+
+    if (sessionStorage.getItem("trialkeeper_mock_publish_conflict") === "1") {
+      const first = found.assignments[0];
+      return jsonResponse(409, {
+        error: {
+          code: "PUBLISH_CONFLICT",
+          message: "Schedule draft is no longer valid and could not be published.",
+          conflicts: [
+            {
+              assignmentId: String(first.id),
+              candidateId: String(first.candidateId),
+              interviewerId: String(first.interviewerId),
+              roundId: first.roundId,
+              code: "INTERVIEWER_BOOKING_CONFLICT",
+              message: "Interviewer has a conflicting confirmed booking or buffer.",
+            },
+          ],
+        },
+      });
+    }
+
+    const bookings = loadCollection(BOOKINGS_STORAGE_KEY, createInitialBookings);
+    const conflicts = [];
+    for (const a of found.assignments) {
+      const aStart = Date.parse(a.startTime);
+      const aEnd = Date.parse(a.endTime);
+      const dupRound = bookings.some(
+        (b) =>
+          b.status === "confirmed" &&
+          String(b.eventId) === String(owningEvent.id) &&
+          String(b.candidateId) === String(a.candidateId) &&
+          b.roundId === a.roundId
+      );
+      if (dupRound) {
+        conflicts.push({
+          assignmentId: String(a.id),
+          candidateId: String(a.candidateId),
+          interviewerId: String(a.interviewerId),
+          roundId: a.roundId,
+          code: "DUPLICATE_ROUND_BOOKING",
+          message: "Candidate already has a confirmed booking for this event round.",
+        });
+      }
+      const overlap = bookings.some((b) => {
+        if (b.status !== "confirmed") return false;
+        const bStart = Date.parse(b.startTime);
+        const bEnd = Date.parse(b.endTime);
+        if (!(aStart < bEnd && aEnd > bStart)) return false;
+        return (
+          String(b.candidateId) === String(a.candidateId) ||
+          String(b.interviewerId) === String(a.interviewerId) ||
+          (a.roomId && b.roomId && String(b.roomId) === String(a.roomId))
+        );
+      });
+      if (overlap) {
+        conflicts.push({
+          assignmentId: String(a.id),
+          candidateId: String(a.candidateId),
+          interviewerId: String(a.interviewerId),
+          roundId: a.roundId,
+          code: "BOOKING_OVERLAP_CONFLICT",
+          message: "Assignment overlaps an existing confirmed booking.",
+        });
+      }
+    }
+    if (conflicts.length > 0) {
+      return jsonResponse(409, {
+        error: {
+          code: "PUBLISH_CONFLICT",
+          message: "Schedule draft is no longer valid and could not be published.",
+          conflicts,
+        },
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    let nextBookingId =
+      bookings.reduce((max, b) => Math.max(max, Number(b.id || 0)), 0) + 1;
+    const createdBookings = [];
+    const notifications = loadCollection(
+      NOTIFICATIONS_STORAGE_KEY,
+      createInitialNotifications
+    );
+    let nextNotifId =
+      notifications.reduce((max, n) => Math.max(max, Number(n.id || 0)), 0) + 1;
+
+    for (const a of found.assignments) {
+      const booking = {
+        id: String(nextBookingId++),
+        availabilityId: String(a.availabilityId || "1"),
+        interviewerId: Number(a.interviewerId),
+        candidateId: Number(a.candidateId),
+        startTime: a.startTime,
+        endTime: a.endTime,
+        eventId: String(owningEvent.id),
+        roundId: a.roundId,
+        roomId: a.roomId ?? null,
+        roomName: a.roomName ?? null,
+        status: "confirmed",
+        cancelledAt: null,
+        sourceScheduleId: String(found.id),
+        createdAt: nowIso,
+      };
+      bookings.push(booking);
+      createdBookings.push(booking);
+
+      const roomSuffix = a.roomName ? ` in ${a.roomName}` : "";
+      notifications.unshift({
+        id: String(nextNotifId++),
+        userId: Number(a.interviewerId),
+        type: "booking_confirmed",
+        title: "New interview booked",
+        message: `An interview (${a.roundId}) was booked with you${roomSuffix}.`,
+        eventId: String(owningEvent.id),
+        isRead: false,
+        createdAt: nowIso,
+      });
+      notifications.unshift({
+        id: String(nextNotifId++),
+        userId: Number(a.candidateId),
+        type: "booking_confirmed",
+        title: "Interview confirmed",
+        message: `Your interview (${a.roundId}) is confirmed${roomSuffix}.`,
+        eventId: String(owningEvent.id),
+        isRead: false,
+        createdAt: nowIso,
+      });
+    }
+
+    saveCollection(BOOKINGS_STORAGE_KEY, bookings);
+    saveCollection(NOTIFICATIONS_STORAGE_KEY, notifications);
+
+    const publishedRecord = {
+      ...found,
+      status: "published",
+      publishedBy: decoded.userId,
+      publishedAt: nowIso,
+      updatedAt: nowIso,
+    };
+    schedules[idx] = publishedRecord;
+    saveCollection(SCHEDULES_STORAGE_KEY, schedules);
+
+    const { assignments: _a, unscheduled: _u, ...meta } = publishedRecord;
     return jsonResponse(200, {
-      status: "success",
-      message: "Schedule generated successfully.",
-      schedule: allPairs,
-      unscheduled: [],
-      errors: [],
+      message: "Schedule published successfully.",
+      schedule: meta,
+      bookings: createdBookings,
     });
   }
 
