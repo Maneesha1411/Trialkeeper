@@ -136,15 +136,45 @@ const createFakeClient = () => {
         };
       }
 
-      if (n.startsWith("SELECT e.id FROM events e JOIN event_candidates ec")) {
+      if (n.includes("FROM events e JOIN event_candidates ec")) {
         const key = `${params[0]}:${params[1]}`;
-        const ok = state.enrollments.has(key) && state.events.get(String(params[0]))?.isActive;
-        return { rows: ok ? [{ id: String(params[0]) }] : [] };
+        const ev = state.events.get(String(params[0]));
+        const ok = state.enrollments.has(key) && ev?.isActive;
+        return {
+          rows: ok
+            ? [
+                {
+                  id: String(params[0]),
+                  time_zone: ev.timeZone || "UTC",
+                  start_date: ev.startDate,
+                  end_date: ev.endDate,
+                },
+              ]
+            : [],
+        };
       }
 
-      if (n.startsWith("SELECT duration_minutes FROM event_rounds")) {
+      if (n.includes("FROM event_working_hours")) {
+        return { rows: state.workingHours.get(String(params[0])) || [] };
+      }
+
+      if (n.includes("FROM event_rounds")) {
         const round = state.rounds.get(`${params[0]}:${params[1]}`);
-        return { rows: round ? [{ duration_minutes: round.durationMinutes }] : [] };
+        return {
+          rows: round
+            ? [
+                {
+                  duration_minutes: round.durationMinutes,
+                  required_skills: round.requiredSkills || [],
+                },
+              ]
+            : [],
+        };
+      }
+
+      if (n.startsWith("SELECT skill_tags FROM users WHERE id = $1")) {
+        const skills = state.interviewerSkills.get(String(params[0])) || [];
+        return { rows: [{ skill_tags: skills }] };
       }
 
       if (n.startsWith("DELETE FROM availability_holds WHERE expires_at <= clock_timestamp()")) {
@@ -474,10 +504,44 @@ beforeEach(() => {
       ["4", { id: "4", interviewerId: 31, startTime: isoPlusHours(-5), endTime: isoPlusHours(-3) }],
     ]),
     events: new Map([
-      ["10", { id: "10", coordinatorId: 4, isActive: true }],
+      [
+        "10",
+        {
+          id: "10",
+          coordinatorId: 4,
+          isActive: true,
+          timeZone: "UTC",
+          startDate: new Date(Date.now()).toISOString().slice(0, 10),
+          endDate: new Date(Date.now() + 5 * 24 * 60 * 60 * 1000)
+            .toISOString()
+            .slice(0, 10),
+        },
+      ],
+    ]),
+    workingHours: new Map([
+      [
+        "10",
+        [
+          "MONDAY",
+          "TUESDAY",
+          "WEDNESDAY",
+          "THURSDAY",
+          "FRIDAY",
+          "SATURDAY",
+          "SUNDAY",
+        ].map((day) => ({
+          day_of_week: day,
+          start_time: "00:00:00",
+          end_time: "23:59:59",
+        })),
+      ],
+    ]),
+    interviewerSkills: new Map([
+      ["31", ["javascript", "react"]],
+      ["32", ["javascript", "node"]],
     ]),
     rounds: new Map([
-      ["10:screen", { durationMinutes: 60 }],
+      ["10:screen", { durationMinutes: 60, requiredSkills: [] }],
     ]),
     enrollments: new Set(["10:21", "10:22"]),
     holds: new Map(),
@@ -1029,4 +1093,71 @@ test("M3: stale expired hold alongside active hold on same interval does not cau
     body: { availabilityId: "1", startTime: start, endTime: end },
   });
   assert.equal(cand2Confirm.status, 201);
+});
+
+test("POST /api/bookings/holds enforces event working hours and round required skills", async () => {
+  state.events.set("10", {
+    id: "10",
+    coordinatorId: 4,
+    isActive: true,
+    timeZone: "UTC",
+    startDate: "2027-02-01",
+    endDate: "2027-02-01",
+  });
+  state.workingHours.set("10", [
+    { day_of_week: "MONDAY", start_time: "09:00:00", end_time: "11:00:00" },
+  ]);
+  state.rounds.set("10:screen", {
+    durationMinutes: 60,
+    requiredSkills: ["React", "TypeScript"],
+  });
+  state.slots.set("1", {
+    id: "1",
+    interviewerId: 31,
+    startTime: "2027-02-01T08:00:00.000Z",
+    endTime: "2027-02-01T12:00:00.000Z",
+  });
+
+  // Outside working hours (08:00-09:00)
+  const outsideHours = await request("POST", "/api/bookings/holds", {
+    token: tokenFor(21, "candidate"),
+    body: {
+      availabilityId: "1",
+      startTime: "2027-02-01T08:00:00.000Z",
+      endTime: "2027-02-01T09:00:00.000Z",
+      eventId: "10",
+      roundId: "screen",
+    },
+  });
+  assert.equal(outsideHours.status, 400);
+  assert.match((await outsideHours.json()).message, /working hours/i);
+
+  // Inside working hours, but interviewer 31 lacks TypeScript
+  state.interviewerSkills.set("31", ["react"]);
+  const missingSkills = await request("POST", "/api/bookings/holds", {
+    token: tokenFor(21, "candidate"),
+    body: {
+      availabilityId: "1",
+      startTime: "2027-02-01T09:00:00.000Z",
+      endTime: "2027-02-01T10:00:00.000Z",
+      eventId: "10",
+      roundId: "screen",
+    },
+  });
+  assert.equal(missingSkills.status, 400);
+  assert.match((await missingSkills.json()).message, /required skills/i);
+
+  // Interviewer 31 has all required skills -> 201
+  state.interviewerSkills.set("31", ["TypeScript", "react"]);
+  const okHold = await request("POST", "/api/bookings/holds", {
+    token: tokenFor(21, "candidate"),
+    body: {
+      availabilityId: "1",
+      startTime: "2027-02-01T09:00:00.000Z",
+      endTime: "2027-02-01T10:00:00.000Z",
+      eventId: "10",
+      roundId: "screen",
+    },
+  });
+  assert.equal(okHold.status, 201);
 });

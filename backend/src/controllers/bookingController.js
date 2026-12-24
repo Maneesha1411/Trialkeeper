@@ -1,6 +1,10 @@
 const pool = require("../config/db");
 const { isValidPositiveBigInt, isValidTimestamp } = require("../utils/validators");
-const { toMillis } = require("../utils/intervals");
+const {
+  getWorkingHourIntervals,
+  hasAllRequiredSkills,
+  toMillis,
+} = require("../utils/intervals");
 
 // Separate advisory-lock namespaces acquired strictly in order:
 // candidate (1414677314) -> interviewer (1414677315) -> availability row FOR UPDATE
@@ -124,9 +128,19 @@ const parseOptionalInterval = (body) => {
   return { startTime: body.startTime, endTime: body.endTime };
 };
 
-const validateEventAndRound = async (client, eventId, roundId, candidateId, startMs, endMs) => {
+const validateEventAndRound = async (
+  client,
+  eventId,
+  roundId,
+  candidateId,
+  interviewerId,
+  startMs,
+  endMs
+) => {
   const eventResult = await client.query(
-    `SELECT e.id
+    `SELECT e.id, e.time_zone,
+            e.start_date::text AS start_date,
+            e.end_date::text AS end_date
      FROM events e
      JOIN event_candidates ec ON ec.event_id = e.id
      WHERE e.id = $1
@@ -139,9 +153,32 @@ const validateEventAndRound = async (client, eventId, roundId, candidateId, star
     return { status: 404, message: "Event not found." };
   }
 
+  const eventRow = eventResult.rows[0];
+  const hoursResult = await client.query(
+    `SELECT day_of_week, start_time::text AS start_time, end_time::text AS end_time
+     FROM event_working_hours
+     WHERE event_id = $1`,
+    [eventId]
+  );
+  const workingHourIntervals = getWorkingHourIntervals(
+    eventRow.start_date,
+    eventRow.end_date,
+    eventRow.time_zone,
+    hoursResult.rows
+  );
+  const fitsWorkingHours = workingHourIntervals.some(
+    (wh) => startMs >= toMillis(wh.startTime) && endMs <= toMillis(wh.endTime)
+  );
+  if (!fitsWorkingHours) {
+    return {
+      status: 400,
+      message: "Requested time must be within the event's working hours.",
+    };
+  }
+
   if (roundId !== null) {
     const roundResult = await client.query(
-      `SELECT duration_minutes
+      `SELECT duration_minutes, required_skills
        FROM event_rounds
        WHERE event_id = $1 AND round_id = $2`,
       [eventId, roundId]
@@ -155,6 +192,25 @@ const validateEventAndRound = async (client, eventId, roundId, candidateId, star
         status: 400,
         message: "Requested interval duration must match the round duration.",
       };
+    }
+
+    const requiredSkills = Array.isArray(roundResult.rows[0].required_skills)
+      ? roundResult.rows[0].required_skills
+      : [];
+    if (requiredSkills.length > 0) {
+      const interviewerResult = await client.query(
+        `SELECT skill_tags
+         FROM users
+         WHERE id = $1`,
+        [interviewerId]
+      );
+      const interviewerSkills = interviewerResult.rows[0]?.skill_tags || [];
+      if (!hasAllRequiredSkills(interviewerSkills, requiredSkills)) {
+        return {
+          status: 400,
+          message: "The interviewer does not have all required skills for this round.",
+        };
+      }
     }
   }
 
@@ -285,6 +341,7 @@ const createHold = async (req, res) => {
         eventId,
         roundId,
         req.user.userId,
+        slot.interviewer_id,
         startMs,
         endMs
       );
@@ -696,6 +753,7 @@ const confirmBooking = async (req, res) => {
         String(hold.event_id),
         hold.round_id ?? null,
         req.user.userId,
+        hold.interviewer_id,
         holdStartMs,
         holdEndMs
       );

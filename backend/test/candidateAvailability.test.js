@@ -19,7 +19,9 @@ let deleteRowCount;
 let slotRows;
 let blockedSlotRows;
 let candidateBookingRows;
+let workingHourRows;
 let roundRow;
+let eventMeta;
 
 const tokenFor = (userId, role) =>
   jwt.sign({ userId, role }, testJwtSecret, { expiresIn: "5m" });
@@ -39,15 +41,10 @@ const request = (method, route, { token, body } = {}) => {
   });
 };
 
-const futureWindow = () => {
-  const start = new Date(Date.now() + 48 * 60 * 60 * 1000);
-  start.setUTCMinutes(0, 0, 0);
-  const end = new Date(start.getTime() + 60 * 60 * 1000);
-  return {
-    startTime: start.toISOString(),
-    endTime: end.toISOString(),
-  };
-};
+const futureWindow = () => ({
+  startTime: "2027-02-01T09:00:00.000Z",
+  endTime: "2027-02-01T10:00:00.000Z",
+});
 
 before(async () => {
   process.env.JWT_SECRET = testJwtSecret;
@@ -79,6 +76,7 @@ beforeEach(() => {
     {
       id: "55",
       interviewer_id: 31,
+      skill_tags: ["javascript", "react"],
       start_time: "2027-02-01T09:00:00.000Z",
       end_time: "2027-02-01T12:00:00.000Z",
       db_now: "2026-12-24T07:00:00.000Z",
@@ -86,7 +84,21 @@ beforeEach(() => {
   ];
   blockedSlotRows = [];
   candidateBookingRows = [];
-  roundRow = { duration_minutes: 30 };
+  workingHourRows = [
+    {
+      day_of_week: "MONDAY",
+      start_time: "09:00:00",
+      end_time: "17:00:00",
+    },
+  ];
+  roundRow = { duration_minutes: 30, required_skills: [] };
+  eventMeta = {
+    time_zone: "UTC",
+    start_date: "2027-02-01",
+    end_date: "2027-02-03",
+    range_start: "2027-02-01T00:00:00.000Z",
+    range_end: "2027-02-04T00:00:00.000Z",
+  };
 
   pool.query = async (sql, values = []) => {
     const normalized = sql.replace(/\s+/g, " ").trim();
@@ -104,12 +116,13 @@ beforeEach(() => {
         rows: [
           {
             id: values[0],
-            time_zone: "UTC",
-            range_start: "2027-02-01T00:00:00.000Z",
-            range_end: "2027-02-04T00:00:00.000Z",
+            ...eventMeta,
           },
         ],
       };
+    }
+    if (normalized.includes("FROM event_working_hours")) {
+      return { rows: workingHourRows };
     }
     if (
       normalized.startsWith("SELECT ") &&
@@ -232,6 +245,8 @@ test("candidate creates event availability and handles validation and overlap co
   for (const badBody of [
     { startTime: "2027-02-01T09:00:00", endTime: "2027-02-01T10:00:00Z" },
     { startTime: "2027-02-01T11:00:00Z", endTime: "2027-02-01T10:00:00Z" },
+    { startTime: "2027-01-31T23:00:00Z", endTime: "2027-02-01T00:30:00Z" },
+    { startTime: "2027-02-04T00:00:00Z", endTime: "2027-02-04T01:00:00Z" },
     { startTime: window.startTime, endTime: window.endTime, extra: true },
   ]) {
     const bad = await request("POST", "/api/events/12/my-availability", {
@@ -387,4 +402,53 @@ test("invalid event id returns 400 INVALID_EVENT_ID", async () => {
   const result = await response.json();
   assert.equal(response.status, 400);
   assert.equal(result.error.code, "INVALID_EVENT_ID");
+});
+
+test("GET /api/events/:id/slots clips to working hours in event timezone and filters by required skills", async () => {
+  eventMeta = {
+    time_zone: "Asia/Kolkata",
+    start_date: "2027-02-01",
+    end_date: "2027-02-01",
+    range_start: "2027-01-31T18:30:00.000Z",
+    range_end: "2027-02-01T18:30:00.000Z",
+  };
+  // 09:00-11:00 IST = 03:30-05:30 UTC
+  workingHourRows = [
+    { day_of_week: "MONDAY", start_time: "09:00:00", end_time: "11:00:00" },
+  ];
+  roundRow = {
+    duration_minutes: 30,
+    required_skills: ["React", "TypeScript"],
+  };
+  slotRows = [
+    {
+      id: "55",
+      interviewer_id: 31,
+      skill_tags: ["react"], // missing TypeScript
+      start_time: "2027-02-01T02:00:00.000Z",
+      end_time: "2027-02-01T07:00:00.000Z",
+      db_now: "2026-12-24T07:00:00.000Z",
+    },
+    {
+      id: "56",
+      interviewer_id: 32,
+      skill_tags: ["typescript", "react", "node"],
+      start_time: "2027-02-01T02:00:00.000Z",
+      end_time: "2027-02-01T07:00:00.000Z",
+      db_now: "2026-12-24T07:00:00.000Z",
+    },
+  ];
+
+  const response = await request("GET", "/api/events/12/slots?roundId=frontend", {
+    token: tokenFor(21, "candidate"),
+  });
+  const result = await response.json();
+  assert.equal(response.status, 200);
+  assert.deepEqual(result.slots, [
+    {
+      availabilityId: "56",
+      startTime: "2027-02-01T03:30:00.000Z",
+      endTime: "2027-02-01T05:30:00.000Z",
+    },
+  ]);
 });

@@ -301,7 +301,7 @@ const deleteWorkingHour = async (req, res) => {
 };
 
 const getRounds = async (req, res) => {
-  await withOwnedEvent(req, res, "Round lookup", async () => {
+  const fetchRounds = async () => {
     const result = await pool.query(
       `SELECT round_id, round_order, duration_minutes, required_skills
        FROM event_rounds
@@ -310,7 +310,37 @@ const getRounds = async (req, res) => {
       [req.params.id]
     );
     return res.status(200).json({ rounds: result.rows.map(mapRound) });
-  });
+  };
+
+  if (req.user && req.user.role === "candidate") {
+    if (!isPositiveId(req.params.id)) {
+      return errorResponse(res, 400, "INVALID_EVENT_ID", "Event id must be a positive integer.");
+    }
+    const candidateId = requestCoordinatorId(req);
+    if (candidateId === null) {
+      return errorResponse(res, 401, "INVALID_TOKEN", "The authenticated candidate is invalid.");
+    }
+    try {
+      const enrolled = await pool.query(
+        `SELECT e.id
+         FROM events e
+         JOIN event_candidates ec ON ec.event_id = e.id
+         WHERE e.id = $1
+           AND ec.candidate_id = $2
+           AND e.is_active = TRUE`,
+        [req.params.id, candidateId]
+      );
+      if (enrolled.rows.length === 0) {
+        return errorResponse(res, 404, "EVENT_NOT_FOUND", "Event not found.");
+      }
+      await fetchRounds();
+    } catch (error) {
+      respondToDatabaseError(res, error, "Round lookup");
+    }
+    return;
+  }
+
+  await withOwnedEvent(req, res, "Round lookup", fetchRounds);
 };
 
 const createRound = async (req, res) => {
