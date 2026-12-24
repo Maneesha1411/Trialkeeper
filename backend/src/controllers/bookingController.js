@@ -5,6 +5,7 @@ const {
   hasAllRequiredSkills,
   toMillis,
 } = require("../utils/intervals");
+const { createNotification } = require("../services/notificationService");
 
 // Separate advisory-lock namespaces acquired strictly in order:
 // candidate (1414677314) -> interviewer (1414677315) -> availability row FOR UPDATE
@@ -56,6 +57,8 @@ const mapHold = (row) => ({
   endTime: row.end_time,
   eventId: row.event_id !== undefined && row.event_id !== null ? String(row.event_id) : null,
   roundId: row.round_id ?? null,
+  roomId: row.room_id !== undefined && row.room_id !== null ? String(row.room_id) : null,
+  roomName: row.room_name ?? null,
   expiresAt: row.expires_at,
   createdAt: row.created_at,
 });
@@ -69,6 +72,8 @@ const mapBooking = (row) => ({
   endTime: row.end_time,
   eventId: row.event_id !== undefined && row.event_id !== null ? String(row.event_id) : null,
   roundId: row.round_id ?? null,
+  roomId: row.room_id !== undefined && row.room_id !== null ? String(row.room_id) : null,
+  roomName: row.room_name ?? null,
   status: row.status || "confirmed",
   cancelledAt: row.cancelled_at ?? null,
   createdAt: row.created_at,
@@ -406,13 +411,15 @@ const createHold = async (req, res) => {
 
     // 6. Check overlapping active holds for interviewer and candidate.
     const existingHoldResult = await client.query(
-      `SELECT id, availability_id, interviewer_id, candidate_id,
-              start_time, end_time, event_id, round_id, expires_at, created_at
-       FROM availability_holds
-       WHERE expires_at > clock_timestamp()
-         AND (interviewer_id = $1 OR candidate_id = $2)
-         AND tstzrange(start_time, end_time, '[)') && tstzrange($3::timestamptz, $4::timestamptz, '[)')
-       FOR UPDATE`,
+      `SELECT h.id, h.availability_id, h.interviewer_id, h.candidate_id,
+              h.start_time, h.end_time, h.event_id, h.round_id, h.room_id,
+              r.name AS room_name, h.expires_at, h.created_at
+       FROM availability_holds h
+       LEFT JOIN rooms r ON r.id = h.room_id
+       WHERE h.expires_at > clock_timestamp()
+         AND (h.interviewer_id = $1 OR h.candidate_id = $2)
+         AND tstzrange(h.start_time, h.end_time, '[)') && tstzrange($3::timestamptz, $4::timestamptz, '[)')
+       FOR UPDATE OF h`,
       [slot.interviewer_id, req.user.userId, startTime, endTime]
     );
 
@@ -460,20 +467,72 @@ const createHold = async (req, res) => {
       });
     }
 
+    // 7. Assign a free room if any rooms exist in the system.
+    let assignedRoomId = null;
+    let assignedRoomName = null;
+    const roomsResult = await client.query(
+      `SELECT id, name
+       FROM rooms
+       ORDER BY id ASC
+       FOR UPDATE`
+    );
+
+    if (roomsResult.rows.length > 0) {
+      const freeRoomResult = await client.query(
+        `SELECT r.id, r.name
+         FROM rooms r
+         WHERE NOT EXISTS (
+           SELECT 1
+           FROM interview_bookings b
+           WHERE b.room_id = r.id
+             AND b.status = 'confirmed'
+             AND tstzrange(b.start_time, b.end_time, '[)') && tstzrange($1::timestamptz, $2::timestamptz, '[)')
+         )
+           AND NOT EXISTS (
+             SELECT 1
+             FROM availability_holds h
+             WHERE h.room_id = r.id
+               AND h.expires_at > clock_timestamp()
+               AND tstzrange(h.start_time, h.end_time, '[)') && tstzrange($1::timestamptz, $2::timestamptz, '[)')
+           )
+         ORDER BY r.id ASC
+         LIMIT 1`,
+        [startTime, endTime]
+      );
+      if (freeRoomResult.rows.length === 0) {
+        clientError = await rollback(client);
+        transactionStarted = false;
+        return res.status(409).json({
+          message: "No room is free at this time.",
+        });
+      }
+      assignedRoomId = freeRoomResult.rows[0].id;
+      assignedRoomName = freeRoomResult.rows[0].name;
+    }
+
     const holdResult = await client.query(
       `WITH hold_clock AS (
          SELECT clock_timestamp() AS created_at
        )
        INSERT INTO availability_holds
          (availability_id, interviewer_id, candidate_id, start_time, end_time,
-          event_id, round_id, expires_at, created_at)
+          event_id, round_id, room_id, expires_at, created_at)
        SELECT $1, $2, $3, $4::timestamptz, $5::timestamptz,
-              $6, $7, hold_clock.created_at + INTERVAL '5 minutes',
+              $6, $7, $8, hold_clock.created_at + INTERVAL '5 minutes',
               hold_clock.created_at
        FROM hold_clock
        RETURNING id, availability_id, interviewer_id, candidate_id,
-                 start_time, end_time, event_id, round_id, expires_at, created_at`,
-      [availabilityId, slot.interviewer_id, req.user.userId, startTime, endTime, eventId, roundId]
+                 start_time, end_time, event_id, round_id, room_id, expires_at, created_at`,
+      [
+        availabilityId,
+        slot.interviewer_id,
+        req.user.userId,
+        startTime,
+        endTime,
+        eventId,
+        roundId,
+        assignedRoomId,
+      ]
     );
 
     await client.query("COMMIT");
@@ -481,7 +540,10 @@ const createHold = async (req, res) => {
 
     return res.status(201).json({
       message: "Availability slot held for five minutes.",
-      hold: mapHold(holdResult.rows[0]),
+      hold: mapHold({
+        ...holdResult.rows[0],
+        room_name: assignedRoomName,
+      }),
     });
   } catch (error) {
     if (transactionStarted) {
@@ -812,15 +874,15 @@ const confirmBooking = async (req, res) => {
     const newBookingResult = await client.query(
       `INSERT INTO interview_bookings
          (availability_id, interviewer_id, candidate_id, start_time, end_time,
-          event_id, round_id, status)
+          event_id, round_id, room_id, status)
        SELECT availability_id, interviewer_id, $2, start_time, end_time,
-              event_id, round_id, 'confirmed'
+              event_id, round_id, room_id, 'confirmed'
        FROM availability_holds
        WHERE id = $1
          AND candidate_id = $2
          AND expires_at > clock_timestamp()
        RETURNING id, availability_id, interviewer_id, candidate_id,
-                 start_time, end_time, event_id, round_id, status, cancelled_at, created_at`,
+                 start_time, end_time, event_id, round_id, room_id, status, cancelled_at, created_at`,
       [hold.id, req.user.userId]
     );
 
@@ -850,16 +912,52 @@ const confirmBooking = async (req, res) => {
       throw new Error("The candidate hold changed during booking confirmation.");
     }
 
+    const createdBookingRow = newBookingResult.rows[0];
+    let roomName = null;
+    if (createdBookingRow.room_id !== undefined && createdBookingRow.room_id !== null) {
+      const roomRes = await client.query(
+        `SELECT name FROM rooms WHERE id = $1`,
+        [createdBookingRow.room_id]
+      );
+      roomName = roomRes.rows[0]?.name ?? null;
+    }
+
+    const roundLabel = hold.round_id ? ` (${hold.round_id})` : "";
+    const roomLabel = roomName ? ` in ${roomName}` : "";
+    await createNotification(client, {
+      userId: req.user.userId,
+      type: "booking_confirmed",
+      title: "Interview confirmed",
+      message: `Your interview${roundLabel} is confirmed${roomLabel}.`,
+      eventId: hold.event_id ?? null,
+    });
+    await createNotification(client, {
+      userId: hold.interviewer_id,
+      type: "booking_confirmed",
+      title: "New interview booked",
+      message: `An interview${roundLabel} was booked with you${roomLabel}.`,
+      eventId: hold.event_id ?? null,
+    });
+
     await client.query("COMMIT");
     transactionStarted = false;
 
     return res.status(201).json({
       message: "Interview booking confirmed.",
-      booking: mapBooking(newBookingResult.rows[0]),
+      booking: mapBooking({
+        ...createdBookingRow,
+        room_name: roomName,
+      }),
     });
   } catch (error) {
     if (transactionStarted) {
       clientError = await rollback(client);
+    }
+
+    if (error.constraint === "interview_bookings_no_room_overlap") {
+      return res.status(409).json({
+        message: "No room is free at this time.",
+      });
     }
 
     if (error.code === "23505" || error.code === "23P01") {
@@ -991,6 +1089,26 @@ const cancelBooking = async (req, res) => {
       [bookingId, req.user.userId]
     );
 
+    const recipients = new Set();
+    for (const id of [
+      booking.candidate_id,
+      booking.interviewer_id,
+      booking.event_coordinator_id,
+    ]) {
+      if (id !== null && id !== undefined && String(id) !== userId) {
+        recipients.add(String(id));
+      }
+    }
+    for (const recipientId of recipients) {
+      await createNotification(client, {
+        userId: Number(recipientId),
+        type: "booking_cancelled",
+        title: "Interview cancelled",
+        message: `Interview booking #${bookingId} was cancelled.`,
+        eventId: booking.event_id ?? null,
+      });
+    }
+
     await client.query("COMMIT");
     transactionStarted = false;
 
@@ -1037,8 +1155,10 @@ const listMyBookings = async (req, res) => {
     const result = await pool.query(
       `SELECT b.id, b.availability_id, b.interviewer_id,
               b.start_time, b.end_time, b.event_id, b.round_id,
+              b.room_id, r.name AS room_name,
               b.status, b.cancelled_at
        FROM interview_bookings b
+       LEFT JOIN rooms r ON r.id = b.room_id
        WHERE b.candidate_id = $1${statusClause}
        ORDER BY b.start_time ASC, b.id ASC`,
       params
@@ -1053,6 +1173,8 @@ const listMyBookings = async (req, res) => {
         endTime: row.end_time,
         eventId: row.event_id !== undefined && row.event_id !== null ? String(row.event_id) : null,
         roundId: row.round_id ?? null,
+        roomId: row.room_id !== undefined && row.room_id !== null ? String(row.room_id) : null,
+        roomName: row.room_name ?? null,
         status: row.status,
         cancelledAt: row.cancelled_at ?? null,
       })),
@@ -1111,9 +1233,11 @@ const listInterviewerBookings = async (req, res) => {
       `SELECT b.id, b.availability_id, b.candidate_id,
               u.name AS candidate_name, u.email AS candidate_email,
               b.start_time, b.end_time, b.event_id, b.round_id,
+              b.room_id, r.name AS room_name,
               b.status, b.cancelled_at
        FROM interview_bookings b
        JOIN users u ON u.id = b.candidate_id
+       LEFT JOIN rooms r ON r.id = b.room_id
        WHERE ${clauses.join(" AND ")}
        ORDER BY b.start_time ASC, b.id ASC`,
       params
@@ -1130,6 +1254,8 @@ const listInterviewerBookings = async (req, res) => {
         endTime: row.end_time,
         eventId: row.event_id !== undefined && row.event_id !== null ? String(row.event_id) : null,
         roundId: row.round_id ?? null,
+        roomId: row.room_id !== undefined && row.room_id !== null ? String(row.room_id) : null,
+        roomName: row.room_name ?? null,
         status: row.status,
         cancelledAt: row.cancelled_at ?? null,
       })),
@@ -1190,10 +1316,12 @@ const listEventBookings = async (req, res) => {
       `SELECT b.id, b.availability_id, b.candidate_id,
               cu.name AS candidate_name, cu.email AS candidate_email,
               b.interviewer_id, iu.name AS interviewer_name, iu.email AS interviewer_email,
-              b.round_id, b.start_time, b.end_time, b.status, b.cancelled_at
+              b.round_id, b.room_id, r.name AS room_name,
+              b.start_time, b.end_time, b.status, b.cancelled_at
        FROM interview_bookings b
        JOIN users cu ON cu.id = b.candidate_id
        JOIN users iu ON iu.id = b.interviewer_id
+       LEFT JOIN rooms r ON r.id = b.room_id
        WHERE ${clauses.join(" AND ")}
        ORDER BY b.start_time ASC, b.id ASC`,
       params
@@ -1210,6 +1338,8 @@ const listEventBookings = async (req, res) => {
         interviewerName: row.interviewer_name,
         interviewerEmail: row.interviewer_email,
         roundId: row.round_id ?? null,
+        roomId: row.room_id !== undefined && row.room_id !== null ? String(row.room_id) : null,
+        roomName: row.room_name ?? null,
         startTime: row.start_time,
         endTime: row.end_time,
         status: row.status,

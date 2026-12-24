@@ -126,6 +126,10 @@ def _assignment_candidates(request: SchedulingRequest):
     zone = ZoneInfo(request.time_zone)
     windows = _local_windows(request)
     rounds = sorted(request.rounds, key=lambda round_item: round_item.order)
+    room_entries = [
+        (room.room_id, _utc_intervals(room.busy_intervals))
+        for room in request.rooms
+    ]
     assignments = []
 
     for candidate in request.candidates:
@@ -182,20 +186,38 @@ def _assignment_candidates(request: SchedulingRequest):
                         if local_start.minute % START_INCREMENT_MINUTES != 0:
                             continue
 
-                        choices.append(
-                            {
-                                "candidate_id": candidate.candidate_id,
-                                "round_id": round_item.round_id,
-                                "round_order": round_item.order,
-                                "interviewer_id": interviewer.interviewer_id,
-                                "start": start,
-                                "end": end,
-                            }
-                        )
+                        if not room_entries:
+                            choices.append(
+                                {
+                                    "candidate_id": candidate.candidate_id,
+                                    "round_id": round_item.round_id,
+                                    "round_order": round_item.order,
+                                    "interviewer_id": interviewer.interviewer_id,
+                                    "room_id": None,
+                                    "start": start,
+                                    "end": end,
+                                }
+                            )
+                        else:
+                            for room_id, room_busy in room_entries:
+                                if _intervals_overlap(start, end, room_busy):
+                                    continue
+                                choices.append(
+                                    {
+                                        "candidate_id": candidate.candidate_id,
+                                        "round_id": round_item.round_id,
+                                        "round_order": round_item.order,
+                                        "interviewer_id": interviewer.interviewer_id,
+                                        "room_id": room_id,
+                                        "start": start,
+                                        "end": end,
+                                    }
+                                )
 
             unique_choices = {
                 (
                     choice["interviewer_id"],
+                    choice["room_id"],
                     choice["start"],
                 ): choice
                 for choice in choices
@@ -228,6 +250,14 @@ def _has_conflict(
         ):
             return True
 
+    if (
+        left["room_id"] is not None
+        and left["room_id"] == right["room_id"]
+        and left["start"] < right["end"]
+        and right["start"] < left["end"]
+    ):
+        return True
+
     return False
 
 
@@ -244,6 +274,7 @@ def _build_response(
             candidate_id=choice["candidate_id"],
             round_id=choice["round_id"],
             interviewer_id=choice["interviewer_id"],
+            room_id=choice["room_id"],
             start_time=choice["start"],
             end_time=choice["end"],
         )

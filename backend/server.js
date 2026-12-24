@@ -9,6 +9,8 @@ const bookingRoutes = require("./src/routes/bookingRoutes");
 const scheduleRoutes = require("./src/routes/scheduleRoutes");
 const eventRoutes = require("./src/routes/eventRoutes");
 const candidateRoutes = require("./src/routes/candidateRoutes");
+const roomRoutes = require("./src/routes/roomRoutes");
+const notificationRoutes = require("./src/routes/notificationRoutes");
 
 const app = express();
 app.disable("x-powered-by");
@@ -57,6 +59,8 @@ app.use("/api/bookings", bookingRoutes);
 app.use("/api/schedules", scheduleRoutes);
 app.use("/api/events", eventRoutes);
 app.use("/api/candidates", candidateRoutes);
+app.use("/api/rooms", roomRoutes);
+app.use("/api/notifications", notificationRoutes);
 
 app.get("/health", async (req, res) => {
   try {

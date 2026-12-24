@@ -103,6 +103,7 @@ beforeEach(() => {
       { interviewer_id: 31, start_time: new Date("2027-01-04T09:00:00Z"), end_time: new Date("2027-01-04T12:00:00Z") },
     ],
     conflicts: [],
+    rooms: [],
     noEvent: false,
     databaseFailure: false,
   };
@@ -113,6 +114,9 @@ beforeEach(() => {
     }
     if (sql.includes("FROM events")) {
       return { rows: fixture.noEvent ? [] : [fixture.event] };
+    }
+    if (sql.includes("FROM rooms")) {
+      return { rows: fixture.rooms || [] };
     }
     if (sql.includes("FROM event_working_hours")) {
       return { rows: fixture.hours };
@@ -335,10 +339,60 @@ test("scheduling query subtracts exact confirmed booking intervals rather than w
     assert.equal(response.status, 200);
     const conflictSql = seenSql.find((s) => s.includes("FROM interview_bookings b"));
     assert.ok(conflictSql);
-    assert.match(conflictSql, /b\.interviewer_id, b\.start_time, b\.end_time/);
+    assert.match(conflictSql, /b\.interviewer_id, b\.room_id, b\.start_time, b\.end_time/);
     assert.match(conflictSql, /b\.status = 'confirmed'/);
-    assert.match(conflictSql, /h\.interviewer_id, h\.start_time, h\.end_time/);
+    assert.match(conflictSql, /h\.interviewer_id, h\.room_id, h\.start_time, h\.end_time/);
   } finally {
     pool.query = prevQuery;
   }
+});
+
+test("sends rooms and busy times to solver and attaches roomName to response", async () => {
+  fixture.rooms = [{ id: 9, name: "Room Alpha" }];
+  fixture.conflicts = [
+    {
+      candidate_id: 99,
+      interviewer_id: 99,
+      room_id: 9,
+      start_time: new Date("2027-01-04T09:00:00Z"),
+      end_time: new Date("2027-01-04T09:30:00Z"),
+    },
+  ];
+  mockSolver({
+    status: "success",
+    message: "All required interviews were scheduled.",
+    schedule: [
+      {
+        candidateId: "21",
+        roundId: "screen",
+        interviewerId: "31",
+        roomId: "9",
+        startTime: "2027-01-04T10:00:00.000Z",
+        endTime: "2027-01-04T10:30:00.000Z",
+      },
+    ],
+    unscheduled: [],
+    errors: [],
+  });
+
+  const response = await request("POST", "/api/schedules/generate", {
+    token: tokenFor(4, "coordinator"),
+    body: { eventId: "5" },
+  });
+  const result = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.deepEqual(capturedSolverRequest.rooms, [
+    {
+      roomId: "9",
+      busyIntervals: [
+        {
+          startTime: "2027-01-04T09:00:00.000Z",
+          endTime: "2027-01-04T09:30:00.000Z",
+        },
+      ],
+    },
+  ]);
+  assert.equal(result.schedule[0].roomId, "9");
+  assert.equal(result.schedule[0].roomName, "Room Alpha");
 });

@@ -126,6 +126,11 @@ class BufferSettings(SchemaModel):
     interviewer: NonNegativeInt
 
 
+class RoomInput(SchemaModel):
+    room_id: NonEmptyString
+    busy_intervals: list[TimestampInterval] = Field(default_factory=list)
+
+
 class SchedulingRequest(SchemaModel):
     event_id: NonEmptyString
     time_zone: NonEmptyString
@@ -135,6 +140,7 @@ class SchedulingRequest(SchemaModel):
     rounds: list[InterviewRound] = Field(min_length=1)
     candidates: list[CandidateInput] = Field(min_length=1)
     interviewers: list[InterviewerInput] = Field(min_length=1)
+    rooms: list[RoomInput] = Field(default_factory=list)
 
     @field_validator("time_zone")
     @classmethod
@@ -165,6 +171,10 @@ class SchedulingRequest(SchemaModel):
         if len(interviewer_ids) != len(set(interviewer_ids)):
             raise ValueError("interviewerId values must be unique.")
 
+        room_ids = [room.room_id for room in self.rooms]
+        if len(room_ids) != len(set(room_ids)):
+            raise ValueError("roomId values must be unique.")
+
         event_zone = ZoneInfo(self.time_zone)
         range_start = datetime.combine(
             self.date_range.start_date,
@@ -194,6 +204,7 @@ class ScheduledInterview(SchemaModel):
     candidate_id: NonEmptyString
     round_id: NonEmptyString
     interviewer_id: NonEmptyString
+    room_id: NonEmptyString | None = None
     start_time: datetime
     end_time: datetime
 

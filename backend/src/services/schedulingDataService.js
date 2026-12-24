@@ -47,8 +47,14 @@ const loadSchedulingRequest = async (pool, eventId, coordinatorId) => {
   }
 
   const event = eventResult.rows[0];
-  const [hoursResult, roundsResult, candidatesResult, interviewersResult, conflictsResult] =
-    await Promise.all([
+  const [
+    hoursResult,
+    roundsResult,
+    candidatesResult,
+    interviewersResult,
+    conflictsResult,
+    roomsResult,
+  ] = await Promise.all([
       pool.query(
         `SELECT day_of_week, start_time::text AS start_time,
                 end_time::text AS end_time
@@ -94,16 +100,21 @@ const loadSchedulingRequest = async (pool, eventId, coordinatorId) => {
         [event.range_start, event.range_end]
       ),
       pool.query(
-        `SELECT b.candidate_id, b.interviewer_id, b.start_time, b.end_time
+        `SELECT b.candidate_id, b.interviewer_id, b.room_id, b.start_time, b.end_time
          FROM interview_bookings b
          WHERE b.status = 'confirmed'
            AND b.start_time < $1 AND b.end_time > $2
          UNION ALL
-         SELECT h.candidate_id, h.interviewer_id, h.start_time, h.end_time
+         SELECT h.candidate_id, h.interviewer_id, h.room_id, h.start_time, h.end_time
          FROM availability_holds h
          WHERE h.expires_at > clock_timestamp()
            AND h.start_time < $1 AND h.end_time > $2`,
         [event.range_end, event.range_start]
+      ),
+      pool.query(
+        `SELECT id, name
+         FROM rooms
+         ORDER BY id ASC`
       ),
     ]);
 
@@ -121,6 +132,7 @@ const loadSchedulingRequest = async (pool, eventId, coordinatorId) => {
 
   const conflictsByCandidate = new Map();
   const conflictsByInterviewer = new Map();
+  const conflictsByRoom = new Map();
   for (const conflict of conflictsResult.rows) {
     const interval = {
       startTime: asIsoString(conflict.start_time),
@@ -136,6 +148,13 @@ const loadSchedulingRequest = async (pool, eventId, coordinatorId) => {
       ...(conflictsByInterviewer.get(interviewerKey) || []),
       interval,
     ]);
+    if (conflict.room_id !== undefined && conflict.room_id !== null) {
+      const roomKey = String(conflict.room_id);
+      conflictsByRoom.set(roomKey, [
+        ...(conflictsByRoom.get(roomKey) || []),
+        interval,
+      ]);
+    }
   }
 
   const candidatesById = new Map();
@@ -249,6 +268,10 @@ const loadSchedulingRequest = async (pool, eventId, coordinatorId) => {
     })),
     candidates,
     interviewers,
+    rooms: (roomsResult?.rows || []).map((row) => ({
+      roomId: String(row.id),
+      busyIntervals: conflictsByRoom.get(String(row.id)) || [],
+    })),
   };
 };
 

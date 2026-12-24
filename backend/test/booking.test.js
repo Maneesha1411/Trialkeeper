@@ -236,7 +236,10 @@ const createFakeClient = () => {
               rows.push(hold);
             }
           }
-        } else if (n.includes("expires_at > clock_timestamp() AND (interviewer_id = $1")) {
+        } else if (
+          n.includes("expires_at > clock_timestamp()") &&
+          n.includes("interviewer_id = $1")
+        ) {
           const [intId, candId, s, e] = params;
           for (const hold of state.holds.values()) {
             if (
@@ -279,8 +282,50 @@ const createFakeClient = () => {
         return { rows: active.map((h) => ({ availability_id: h.availabilityId })) };
       }
 
+      if (n.includes("FROM rooms") && n.includes("NOT EXISTS")) {
+        const [s, e] = params;
+        const rooms = [...state.rooms.values()].sort((a, b) => Number(a.id) - Number(b.id));
+        const free = rooms.find((room) => {
+          const busyBooking = [...state.bookings.values()].some(
+            (b) =>
+              b.status === "confirmed" &&
+              String(b.roomId) === String(room.id) &&
+              overlaps(b.startTime, b.endTime, s, e)
+          );
+          const busyHold = [...state.holds.values()].some(
+            (h) =>
+              Date.parse(h.expiresAt) > Date.now() &&
+              String(h.roomId) === String(room.id) &&
+              overlaps(h.startTime, h.endTime, s, e)
+          );
+          return !busyBooking && !busyHold;
+        });
+        return { rows: free ? [{ id: free.id, name: free.name }] : [] };
+      }
+
+      if (n.startsWith("SELECT id, name FROM rooms")) {
+        return {
+          rows: [...state.rooms.values()]
+            .sort((a, b) => Number(a.id) - Number(b.id))
+            .map((r) => ({ id: r.id, name: r.name })),
+        };
+      }
+
+      if (n.startsWith("SELECT name FROM rooms WHERE id = $1")) {
+        const room = state.rooms.get(String(params[0]));
+        return { rows: room ? [{ name: room.name }] : [] };
+      }
+
+      if (n.startsWith("INSERT INTO notifications")) {
+        const [userId, type, title, message, eventId] = params;
+        const notif = { userId, type, title, message, eventId };
+        state.notifications.push(notif);
+        undoActions.push(() => state.notifications.pop());
+        return { rows: [] };
+      }
+
       if (n.includes("INSERT INTO availability_holds")) {
-        const [availId, intId, candId, s, e, eventId, roundId] = params;
+        const [availId, intId, candId, s, e, eventId, roundId, roomId] = params;
         const id = String(state.nextHoldId++);
         const createdAt = new Date().toISOString();
         const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
@@ -293,6 +338,7 @@ const createFakeClient = () => {
           endTime: e,
           eventId: eventId ?? null,
           roundId: roundId ?? null,
+          roomId: roomId ?? null,
           createdAt,
           expiresAt,
         };
@@ -309,6 +355,7 @@ const createFakeClient = () => {
               end_time: hold.endTime,
               event_id: hold.eventId,
               round_id: hold.roundId,
+              room_id: hold.roomId,
               expires_at: hold.expiresAt,
               created_at: hold.createdAt,
             },
@@ -373,6 +420,7 @@ const createFakeClient = () => {
           endTime: hold.endTime,
           eventId: hold.eventId,
           roundId: hold.roundId,
+          roomId: hold.roomId ?? null,
           status: "confirmed",
           cancelledAt: null,
           cancelledBy: null,
@@ -391,6 +439,7 @@ const createFakeClient = () => {
               end_time: booking.endTime,
               event_id: booking.eventId,
               round_id: booking.roundId,
+              room_id: booking.roomId,
               status: booking.status,
               cancelled_at: booking.cancelledAt,
               created_at: booking.createdAt,
@@ -493,6 +542,8 @@ beforeEach(() => {
   state = {
     nextHoldId: 1,
     nextBookingId: 1,
+    rooms: new Map(),
+    notifications: [],
     slots: new Map([
       // 4-hour future window for interviewer 31
       ["1", { id: "1", interviewerId: 31, startTime: isoPlusHours(48), endTime: isoPlusHours(52) }],
@@ -562,7 +613,7 @@ beforeEach(() => {
       const ev = state.events.get(String(params[0]));
       return { rows: ev && String(ev.coordinatorId) === String(params[1]) ? [{ id: ev.id }] : [] };
     }
-    if (n.includes("FROM interview_bookings b WHERE b.candidate_id = $1")) {
+    if (n.includes("FROM interview_bookings b") && n.includes("WHERE b.candidate_id = $1")) {
       const rows = [...state.bookings.values()]
         .filter((b) => String(b.candidateId) === String(params[0]))
         .filter((b) => (params[1] ? b.status === params[1] : true))
@@ -1160,4 +1211,53 @@ test("POST /api/bookings/holds enforces event working hours and round required s
     },
   });
   assert.equal(okHold.status, 201);
+});
+
+test("room reservation on hold/confirm, 409 when all rooms busy, and notifications on confirm & cancel", async () => {
+  state.rooms.set("1", { id: "1", name: "Room Alpha" });
+  const start = isoPlusHours(48);
+  const end = isoPlusHours(49);
+
+  // Candidate 21 holds slot 1 -> gets Room Alpha
+  const hold1 = await request("POST", "/api/bookings/holds", {
+    token: tokenFor(21, "candidate"),
+    body: { availabilityId: "1", startTime: start, endTime: end },
+  });
+  assert.equal(hold1.status, 201);
+  const hold1Body = await hold1.json();
+  assert.equal(hold1Body.hold.roomId, "1");
+  assert.equal(hold1Body.hold.roomName, "Room Alpha");
+
+  // Candidate 22 tries to hold slot 2 at the same time -> only 1 room exists -> 409
+  const hold2 = await request("POST", "/api/bookings/holds", {
+    token: tokenFor(22, "candidate"),
+    body: { availabilityId: "2", startTime: start, endTime: end },
+  });
+  assert.equal(hold2.status, 409);
+  assert.equal((await hold2.json()).message, "No room is free at this time.");
+
+  // Candidate 21 confirms -> booking gets Room Alpha + notifications for candidate 21 and interviewer 31
+  const confirmed = await request("POST", "/api/bookings/confirm", {
+    token: tokenFor(21, "candidate"),
+    body: { holdId: hold1Body.hold.id },
+  });
+  assert.equal(confirmed.status, 201);
+  const confirmedBody = await confirmed.json();
+  assert.equal(confirmedBody.booking.roomId, "1");
+  assert.equal(confirmedBody.booking.roomName, "Room Alpha");
+
+  const confirmNotifUsers = state.notifications
+    .filter((n) => n.type === "booking_confirmed")
+    .map((n) => String(n.userId));
+  assert.deepEqual(confirmNotifUsers.sort(), ["21", "31"]);
+
+  // Candidate 21 cancels -> interviewer 31 gets booking_cancelled notification, candidate 21 does not
+  const cancelled = await request("DELETE", `/api/bookings/${confirmedBody.booking.id}`, {
+    token: tokenFor(21, "candidate"),
+  });
+  assert.equal(cancelled.status, 200);
+  const cancelNotifUsers = state.notifications
+    .filter((n) => n.type === "booking_cancelled")
+    .map((n) => String(n.userId));
+  assert.deepEqual(cancelNotifUsers, ["31"]);
 });

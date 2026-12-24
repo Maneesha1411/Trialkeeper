@@ -8,6 +8,7 @@ const eventRoutes = require("../src/routes/eventRoutes");
 
 const previousJwtSecret = process.env.JWT_SECRET;
 const originalQuery = pool.query;
+const originalConnect = pool.connect;
 const testJwtSecret = "event-enrollment-tests-only-secret";
 let server;
 let baseUrl;
@@ -60,14 +61,21 @@ beforeEach(() => {
   queryFailure = null;
   queryFailurePrefix = null;
   queries = [];
+  pool.connect = async () => ({
+    query: (...args) => pool.query(...args),
+    release: () => {},
+  });
   pool.query = async (sql, values = []) => {
     const normalized = sql.replace(/\s+/g, " ").trim();
+    if (normalized === "BEGIN" || normalized === "COMMIT" || normalized === "ROLLBACK") {
+      return { rows: [], rowCount: 0 };
+    }
     queries.push({ sql: normalized, values });
     if (queryFailure && (!queryFailurePrefix || normalized.startsWith(queryFailurePrefix))) {
       throw queryFailure;
     }
-    if (normalized.startsWith("SELECT id FROM events")) {
-      return { rows: ownedEvent ? [{ id: "12" }] : [] };
+    if (normalized.startsWith("SELECT id, name FROM events") || normalized.startsWith("SELECT id FROM events")) {
+      return { rows: ownedEvent ? [{ id: "12", name: "Test Event" }] : [] };
     }
     if (normalized.startsWith("SELECT u.id AS candidate_id")) {
       return {
@@ -85,6 +93,9 @@ beforeEach(() => {
     if (normalized.startsWith("INSERT INTO event_candidates")) {
       return { rows: [enrollment] };
     }
+    if (normalized.startsWith("INSERT INTO notifications")) {
+      return { rows: [] };
+    }
     if (normalized.startsWith("DELETE FROM event_candidates")) {
       return { rows: enrollment ? [enrollment] : [] };
     }
@@ -94,6 +105,7 @@ beforeEach(() => {
 
 after(async () => {
   pool.query = originalQuery;
+  pool.connect = originalConnect;
   if (previousJwtSecret === undefined) {
     delete process.env.JWT_SECRET;
   } else {

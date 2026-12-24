@@ -64,6 +64,25 @@ const generateSchedule = async (req, res) => {
       );
     }
 
+    if (
+      Array.isArray(solverResult.body.schedule) &&
+      solverResult.body.schedule.some(
+        (item) => item.roomId !== undefined && item.roomId !== null
+      )
+    ) {
+      const roomsResult = await pool.query(`SELECT id, name FROM rooms`);
+      const roomNamesById = new Map(
+        roomsResult.rows.map((r) => [String(r.id), r.name])
+      );
+      solverResult.body.schedule = solverResult.body.schedule.map((item) => ({
+        ...item,
+        roomName:
+          item.roomId !== undefined && item.roomId !== null
+            ? roomNamesById.get(String(item.roomId)) ?? null
+            : null,
+      }));
+    }
+
     return res.status(solverResult.httpStatus).json(solverResult.body);
   } catch (error) {
     if (error.statusCode) {
