@@ -155,3 +155,4 @@ docs/SCHEMA_README.md
 # Python bytecode
 __pycache__/
 *.py[cod]
+.venv/

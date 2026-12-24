@@ -87,11 +87,11 @@ Even with this compact representation, multi-resource scheduling with buffers, r
 TrialKeeper combines three layers in PostgreSQL inside `backend/src/controllers/bookingController.js`:
 
 1. **Short-lived holds (`availability_holds`)**: Selecting a slot creates a 5-minute hold (`expires_at <= created_at + INTERVAL '5 minutes'`). Expired holds overlapping the target resource are purged before checking conflicts.
-2. **Deterministic advisory & row locks**: Every hold and confirm transaction acquires PostgreSQL transaction-scoped advisory locks (`pg_advisory_xact_lock`) in a fixed global order—`candidate` (`1414677314`) then `interviewer` (`1414677315`)—followed by `FOR UPDATE` row locks on `interviewer_availability` and `rooms`. This prevents deadlocks and serializes concurrent bookings.
-3. **Database GiST exclusion constraints (`btree_gist`)**: Even if two requests race, PostgreSQL enforces non-overlapping half-open `[start_time, end_time)` ranges for:
-   - Interviewer holds and confirmed bookings
-   - Candidate holds and confirmed bookings
-   - Room confirmed bookings (`interview_bookings_no_room_overlap`)
+2. **Deterministic advisory & row locks**: Every hold and confirm transaction acquires PostgreSQL transaction-scoped advisory locks (`pg_advisory_xact_lock`) in a fixed global order—`candidate` (`1414677314`) then `interviewer` (`1414677315`)—followed by `FOR UPDATE` row locks on `interviewer_availability` and `rooms`. Overlapping active holds are prevented by these locks plus overlap checks inside the same transaction (an expiry check using the current time cannot be part of a database constraint).
+3. **Database GiST exclusion constraints (`btree_gist`)**: Even if two requests race, PostgreSQL enforces non-overlapping half-open `[start_time, end_time)` ranges for **confirmed bookings** (`WHERE status = 'confirmed'`):
+   - Interviewer (`interview_bookings_no_interviewer_overlap`)
+   - Candidate (`interview_bookings_no_candidate_overlap`)
+   - Room (`interview_bookings_no_room_overlap`)
 
 ---
 
@@ -110,6 +110,8 @@ Apply the SQL files in `backend/` in order (`000` through `006`):
 ---
 
 ## Windows Setup
+
+The backend, solver, and frontend each need their own PowerShell terminal, opened in the main project folder.
 
 ### 1. Database (PostgreSQL)
 1. Install PostgreSQL (with `btree_gist` available, included in standard PostgreSQL installations).
@@ -140,6 +142,9 @@ Apply the SQL files in `backend/` in order (`000` through `006`):
    ```
 
 ### 3. Python Solver (`backend/solver-service/`)
+
+If PowerShell blocks `Activate.ps1`, run `Set-ExecutionPolicy -Scope Process Bypass` first in that terminal.
+
 ```powershell
 cd backend/solver-service
 python -m venv .venv
@@ -189,11 +194,18 @@ Measured with 3 rounds over one 8-hour day on 2 CPU cores:
 
 | Scenario | Scale | Result | Time |
 | --- | --- | --- | --- |
-| Small | 10 candidates | All scheduled | 0.1s |
-| Medium | 20 candidates | All scheduled | 0.3s |
-| Large | 30 candidates | All scheduled | 0.6s |
+| Small | 10 candidates, 4 interviewers, 3 rooms | All scheduled | 0.1s |
+| Medium | 20 candidates, 6 interviewers, 5 rooms | All scheduled | 0.3s |
+| Large | 30 candidates, 8 interviewers, 8 rooms | All scheduled | 0.6s |
 | Larger | 50 candidates, 15 interviewers, 15 rooms | All scheduled | 2.1s |
-| Overcrowded | 100 candidates, 24 interviewers, 24 rooms | 280 of 300 interviews scheduled | 20s |
+| Overcrowded (small) | 20 candidates, 4 interviewers, 3 rooms | 38 of 60 scheduled | 0.6s |
+| Overcrowded (large) | 100 candidates, 24 interviewers, 24 rooms | 280 of 300 scheduled | 20s |
+
+### Edge cases tested
+- **3 candidates requested the last free room at the same moment**: exactly 1 got it and 2 got `"No room is free at this time."`
+- **Second candidate choosing a held slot**: refused
+- **Hold expired before confirming**: refused, slot free again
+- **Solver offline**: clear error with a Try again button
 
 ---
 
