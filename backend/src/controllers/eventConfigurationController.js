@@ -74,13 +74,13 @@ const respondToDatabaseError = (res, error, operation) => {
       "The event configuration violates a database constraint."
     );
   }
-  if (error.code === "23503") {
+  if (error.code === "23503" || (error.code === "23001" && operation === "Round deletion")) {
     if (operation === "Round deletion") {
       return errorResponse(
         res,
         409,
         "ROUND_IN_USE",
-        "Interview round cannot be deleted while bookings reference it."
+        "Interview round cannot be deleted while bookings or schedules reference it."
       );
     }
     return errorResponse(res, 404, "EVENT_NOT_FOUND", "Event not found.");
@@ -348,17 +348,62 @@ const createRound = async (req, res) => {
   if (validated.error) {
     return errorResponse(res, 400, "INVALID_ROUND", validated.error);
   }
-  await withOwnedEvent(req, res, "Round creation", async () => {
+  if (!validateEventRoute(req, res)) {
+    return;
+  }
+
+  let client;
+  let releaseError;
+  let transactionStarted = false;
+
+  try {
+    client = await pool.connect();
+    await client.query("BEGIN");
+    transactionStarted = true;
+
+    // Lock the owning event row FOR NO KEY UPDATE to serialize round creation
+    // with schedule publishing (and draft saves) for the same event, without
+    // blocking unrelated events or Phase 2 FK FOR KEY SHARE checks.
+    const ownedEvent = await client.query(
+      `SELECT id
+       FROM events
+       WHERE id = $1
+         AND coordinator_id = $2
+       FOR NO KEY UPDATE`,
+      [req.params.id, requestCoordinatorId(req)]
+    );
+    if (ownedEvent.rows.length === 0) {
+      await client.query("ROLLBACK");
+      transactionStarted = false;
+      return errorResponse(res, 404, "EVENT_NOT_FOUND", "Event not found.");
+    }
+
     const { roundId, order, durationMinutes, requiredSkills } = validated.value;
-    const result = await pool.query(
+    const result = await client.query(
       `INSERT INTO event_rounds
          (event_id, round_id, round_order, duration_minutes, required_skills)
        VALUES ($1, $2, $3, $4, $5)
        RETURNING round_id, round_order, duration_minutes, required_skills`,
       [req.params.id, roundId, order, durationMinutes, requiredSkills]
     );
+
+    await client.query("COMMIT");
+    transactionStarted = false;
     return res.status(201).json({ round: mapRound(result.rows[0]) });
-  });
+  } catch (error) {
+    if (transactionStarted) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackError) {
+        releaseError = rollbackError;
+      }
+    }
+    return respondToDatabaseError(res, error, "Round creation");
+  } finally {
+    if (client) {
+      client.release(releaseError);
+    }
+  }
 };
 
 const updateRound = async (req, res) => {

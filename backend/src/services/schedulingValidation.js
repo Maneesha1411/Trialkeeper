@@ -313,4 +313,4 @@ const validateSolverResponse = (response, request) => {
   return response;
 };
 
-module.exports = { validateSolverResponse };
+module.exports = { isWithinWorkingHours, normalizeSkill, validateSolverResponse };

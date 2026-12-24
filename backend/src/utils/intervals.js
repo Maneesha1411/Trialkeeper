@@ -8,6 +8,113 @@ const toMillis = (value) => {
   return Date.parse(value);
 };
 
+const floorDivBigInt = (a, b) => (a >= 0n ? a / b : (a - b + 1n) / b);
+const ceilDivBigInt = (a, b) => (a >= 0n ? (a + b - 1n) / b : a / b);
+
+// Parse a PostgreSQL or ISO-8601 TIMESTAMPTZ string (or Date) into exact integer
+// microseconds since the Unix epoch without losing sub-millisecond precision.
+const parseTimestampMicros = (value) => {
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) ? BigInt(ms) * 1000n : null;
+  }
+  if (typeof value !== "string") {
+    return null;
+  }
+  const match =
+    /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}(?::?\d{2}(?::?\d{2})?)?)$/i.exec(
+      value.trim()
+    );
+  if (!match) {
+    return null;
+  }
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const fracMicros = BigInt((match[7] || "").padEnd(6, "0"));
+  const offsetToken = match[8].toUpperCase();
+
+  const localAsUtc = Date.UTC(year, month - 1, day, hour, minute, second);
+  const check = new Date(localAsUtc);
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day ||
+    check.getUTCHours() !== hour ||
+    check.getUTCMinutes() !== minute ||
+    check.getUTCSeconds() !== second
+  ) {
+    return null;
+  }
+
+  let offsetSeconds = 0;
+  if (offsetToken !== "Z") {
+    const sign = offsetToken[0] === "-" ? -1 : 1;
+    const digits = offsetToken.slice(1).replace(/:/g, "");
+    const offHours = Number(digits.slice(0, 2));
+    const offMinutes = digits.length >= 4 ? Number(digits.slice(2, 4)) : 0;
+    const offSeconds = digits.length >= 6 ? Number(digits.slice(4, 6)) : 0;
+    if (offHours > 23 || offMinutes > 59 || offSeconds > 59) {
+      return null;
+    }
+    offsetSeconds = sign * (offHours * 3600 + offMinutes * 60 + offSeconds);
+  }
+
+  const utcMs = localAsUtc - offsetSeconds * 1000;
+  return BigInt(utcMs) * 1000n + fracMicros;
+};
+
+// Round an interval inward to whole milliseconds (start UP, end DOWN) so the
+// millisecond interval sent to the solver is guaranteed to remain contained
+// inside the original PostgreSQL microsecond interval.
+const roundIntervalInwardToMs = (startValue, endValue) => {
+  const startUs = parseTimestampMicros(startValue);
+  const endUs = parseTimestampMicros(endValue);
+  if (startUs === null || endUs === null) {
+    return null;
+  }
+  const startMs = Number(ceilDivBigInt(startUs, 1000n));
+  const endMs = Number(floorDivBigInt(endUs, 1000n));
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+    return null;
+  }
+  return {
+    startTime: new Date(startMs).toISOString(),
+    endTime: new Date(endMs).toISOString(),
+  };
+};
+
+// Round a blocked interval outward to whole milliseconds (start DOWN, end UP)
+// so subtracting a conflict never shrinks a microsecond booking or hold.
+const roundIntervalOutwardToMs = (startValue, endValue) => {
+  const startUs = parseTimestampMicros(startValue);
+  const endUs = parseTimestampMicros(endValue);
+  if (startUs === null || endUs === null || endUs <= startUs) {
+    return null;
+  }
+  const startMs = Number(floorDivBigInt(startUs, 1000n));
+  const endMs = Number(ceilDivBigInt(endUs, 1000n));
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+    return null;
+  }
+  return {
+    startTime: new Date(startMs).toISOString(),
+    endTime: new Date(endMs).toISOString(),
+  };
+};
+
+const floorTimestampToMsIso = (value) => {
+  const micros = parseTimestampMicros(value);
+  if (micros === null) {
+    return new Date(toMillis(value)).toISOString();
+  }
+  return new Date(Number(floorDivBigInt(micros, 1000n))).toISOString();
+};
+
 const intervalsOverlap = (left, right) => {
   const leftStart = toMillis(left.startTime ?? left.start);
   const leftEnd = toMillis(left.endTime ?? left.end);
@@ -288,11 +395,15 @@ const intersectIntervals = (intervals, allowedIntervals) => {
 
 module.exports = {
   clipIntervals,
+  floorTimestampToMsIso,
   getWorkingHourIntervals,
   hasAllRequiredSkills,
   intersectIntervals,
   intervalsOverlap,
   mergeIntervals,
+  parseTimestampMicros,
+  roundIntervalInwardToMs,
+  roundIntervalOutwardToMs,
   subtractAvailabilityWindows,
   subtractIntervals,
   toMillis,

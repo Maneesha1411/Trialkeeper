@@ -67,6 +67,25 @@ test("PostgreSQL scheduling input uses event data and excludes confirmed booking
         "DELETE FROM interview_bookings WHERE availability_id = ANY($1::bigint[])",
         [availabilityIds]
       );
+    }
+    if (eventId) {
+      // Stage 3.2 persists a draft on POST /api/schedules/generate; delete
+      // child records before parent schedules and before deleting the event
+      // (schedules.event_id uses ON DELETE RESTRICT).
+      await pool.query(
+        "DELETE FROM schedule_unscheduled WHERE event_id = $1",
+        [eventId]
+      );
+      await pool.query(
+        "DELETE FROM schedule_assignments WHERE event_id = $1",
+        [eventId]
+      );
+      await pool.query(
+        "DELETE FROM schedules WHERE event_id = $1",
+        [eventId]
+      );
+    }
+    if (availabilityIds.length > 0) {
       await pool.query(
         "DELETE FROM interviewer_availability WHERE id = ANY($1::bigint[])",
         [availabilityIds]

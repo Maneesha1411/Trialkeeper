@@ -154,11 +154,22 @@ export function EventDetailPage() {
   const [cancellingEventBooking, setCancellingEventBooking] = useState(false);
   const [copiedBookingLink, setCopiedBookingLink] = useState(false);
 
-  // Schedule generation state (persists across tab switches)
+  // Schedule generation & persistence state
   const isMountedRef = useRef(true);
+  const scheduleRequestIdRef = useRef(0);
+  const activeEventIdRef = useRef(eventId);
+  activeEventIdRef.current = eventId;
   const [generatingSchedule, setGeneratingSchedule] = useState(false);
+  const [scheduleLoading, setScheduleLoading] = useState(false);
   const [scheduleResult, setScheduleResult] = useState(null);
+  const [scheduleHistory, setScheduleHistory] = useState([]);
   const [scheduleError, setScheduleError] = useState("");
+  const [scheduleActionBusy, setScheduleActionBusy] = useState("");
+  const [scheduleActionSuccess, setScheduleActionSuccess] = useState("");
+  const [scheduleActionError, setScheduleActionError] = useState("");
+  const [publishConflicts, setPublishConflicts] = useState([]);
+  const [confirmDiscardSchedule, setConfirmDiscardSchedule] = useState(false);
+  const [confirmPublishSchedule, setConfirmPublishSchedule] = useState(false);
   const [scheduleStale, setScheduleStale] = useState(false);
   const [mockScenario, setMockScenario] = useState(() => {
     try {
@@ -229,6 +240,65 @@ export function EventDetailPage() {
       }
     }
   }, [eventId]);
+
+  const loadScheduleState = useCallback(async () => {
+    const reqId = ++scheduleRequestIdRef.current;
+    const targetEventId = eventId;
+    setScheduleLoading(true);
+    setScheduleError("");
+    try {
+      const [latestRes, historyRes] = await Promise.all([
+        api.getLatestDraftSchedule(targetEventId),
+        api.getEventSchedules(targetEventId),
+      ]);
+      if (
+        !isMountedRef.current ||
+        reqId !== scheduleRequestIdRef.current ||
+        activeEventIdRef.current !== targetEventId
+      ) {
+        return;
+      }
+      setScheduleResult(latestRes.schedule);
+      setScheduleHistory(historyRes.schedules);
+    } catch (err) {
+      if (
+        !isMountedRef.current ||
+        reqId !== scheduleRequestIdRef.current ||
+        activeEventIdRef.current !== targetEventId
+      ) {
+        return;
+      }
+      setScheduleError(err.message || "Could not load saved schedules.");
+    } finally {
+      if (
+        isMountedRef.current &&
+        reqId === scheduleRequestIdRef.current &&
+        activeEventIdRef.current === targetEventId
+      ) {
+        setScheduleLoading(false);
+      }
+    }
+  }, [eventId]);
+
+  useEffect(() => {
+    setScheduleResult(null);
+    setScheduleHistory([]);
+    setScheduleError("");
+    setScheduleActionBusy("");
+    setScheduleActionSuccess("");
+    setScheduleActionError("");
+    setPublishConflicts([]);
+    setConfirmDiscardSchedule(false);
+    setConfirmPublishSchedule(false);
+    setScheduleStale(false);
+    setGeneratingSchedule(false);
+
+    loadScheduleState();
+
+    return () => {
+      scheduleRequestIdRef.current += 1;
+    };
+  }, [loadScheduleState]);
 
   useEffect(() => {
     if (activeTab === "bookings") {
@@ -693,18 +763,48 @@ export function EventDetailPage() {
   async function handleGenerateSchedule() {
     if (generatingSchedule || scheduleBlockers.length > 0) return;
 
-    // Clear old result, stale flag, and error before starting a new request.
+    const reqId = ++scheduleRequestIdRef.current;
+    const targetEventId = eventId;
+
+    // Clear old result, stale flag, and errors before starting a new request.
     setScheduleResult(null);
     setScheduleError("");
+    setScheduleActionSuccess("");
+    setScheduleActionError("");
+    setPublishConflicts([]);
     setScheduleStale(false);
     setGeneratingSchedule(true);
 
     try {
-      const result = await api.generateSchedule(eventId);
-      if (!isMountedRef.current) return;
+      const result = await api.generateSchedule(targetEventId);
+      if (
+        !isMountedRef.current ||
+        reqId !== scheduleRequestIdRef.current ||
+        activeEventIdRef.current !== targetEventId
+      ) {
+        return;
+      }
       setScheduleResult(result);
+      try {
+        const historyRes = await api.getEventSchedules(targetEventId);
+        if (
+          isMountedRef.current &&
+          reqId === scheduleRequestIdRef.current &&
+          activeEventIdRef.current === targetEventId
+        ) {
+          setScheduleHistory(historyRes.schedules);
+        }
+      } catch {
+        // Keep generated draft visible even if history refresh fails.
+      }
     } catch (err) {
-      if (!isMountedRef.current) return;
+      if (
+        !isMountedRef.current ||
+        reqId !== scheduleRequestIdRef.current ||
+        activeEventIdRef.current !== targetEventId
+      ) {
+        return;
+      }
 
       let msg = err.message || "Could not generate schedule.";
       if (err.status === 409 && err.path) {
@@ -718,8 +818,146 @@ export function EventDetailPage() {
       }
       setScheduleError(msg);
     } finally {
-      if (isMountedRef.current) {
+      if (
+        isMountedRef.current &&
+        reqId === scheduleRequestIdRef.current &&
+        activeEventIdRef.current === targetEventId
+      ) {
         setGeneratingSchedule(false);
+      }
+    }
+  }
+
+  async function handleSelectScheduleVersion(scheduleId) {
+    const reqId = ++scheduleRequestIdRef.current;
+    const targetEventId = eventId;
+    setScheduleActionError("");
+    setScheduleActionSuccess("");
+    setPublishConflicts([]);
+    setScheduleLoading(true);
+    try {
+      const data = await api.getScheduleById(scheduleId);
+      if (
+        !isMountedRef.current ||
+        reqId !== scheduleRequestIdRef.current ||
+        activeEventIdRef.current !== targetEventId
+      ) {
+        return;
+      }
+      setScheduleResult(data.schedule);
+    } catch (err) {
+      if (
+        !isMountedRef.current ||
+        reqId !== scheduleRequestIdRef.current ||
+        activeEventIdRef.current !== targetEventId
+      ) {
+        return;
+      }
+      setScheduleActionError(err.message || "Could not load selected schedule.");
+    } finally {
+      if (
+        isMountedRef.current &&
+        reqId === scheduleRequestIdRef.current &&
+        activeEventIdRef.current === targetEventId
+      ) {
+        setScheduleLoading(false);
+      }
+    }
+  }
+
+  async function handleDiscardSchedule() {
+    if (!scheduleResult?.scheduleId || scheduleActionBusy || scheduleLoading) return;
+    const reqId = ++scheduleRequestIdRef.current;
+    const targetEventId = eventId;
+    setScheduleActionBusy("discard");
+    setScheduleActionError("");
+    setScheduleActionSuccess("");
+    setPublishConflicts([]);
+    try {
+      await api.discardSchedule(scheduleResult.scheduleId);
+      if (
+        !isMountedRef.current ||
+        reqId !== scheduleRequestIdRef.current ||
+        activeEventIdRef.current !== targetEventId
+      ) {
+        return;
+      }
+      setConfirmDiscardSchedule(false);
+      setScheduleActionSuccess("Schedule draft discarded.");
+      await loadScheduleState();
+    } catch (err) {
+      if (
+        !isMountedRef.current ||
+        reqId !== scheduleRequestIdRef.current ||
+        activeEventIdRef.current !== targetEventId
+      ) {
+        return;
+      }
+      setConfirmDiscardSchedule(false);
+      setScheduleActionError(err.message || "Could not discard schedule draft.");
+    } finally {
+      if (
+        isMountedRef.current &&
+        activeEventIdRef.current === targetEventId
+      ) {
+        setScheduleActionBusy("");
+      }
+    }
+  }
+
+  async function handlePublishSchedule() {
+    if (!scheduleResult?.scheduleId || scheduleActionBusy || scheduleLoading) return;
+    const reqId = ++scheduleRequestIdRef.current;
+    const targetEventId = eventId;
+    const targetId = scheduleResult.scheduleId;
+    setScheduleActionBusy("publish");
+    setScheduleActionError("");
+    setScheduleActionSuccess("");
+    setPublishConflicts([]);
+    try {
+      const res = await api.publishSchedule(targetId);
+      if (
+        !isMountedRef.current ||
+        reqId !== scheduleRequestIdRef.current ||
+        activeEventIdRef.current !== targetEventId
+      ) {
+        return;
+      }
+      setConfirmPublishSchedule(false);
+      setScheduleActionSuccess(
+        `${res.message || "Schedule published successfully."} (${res.bookings.length} booking${res.bookings.length === 1 ? "" : "s"} confirmed)`
+      );
+      const [detailRes, historyRes] = await Promise.all([
+        api.getScheduleById(targetId),
+        api.getEventSchedules(targetEventId),
+        loadEventBookings(),
+      ]);
+      if (
+        !isMountedRef.current ||
+        reqId !== scheduleRequestIdRef.current ||
+        activeEventIdRef.current !== targetEventId
+      ) {
+        return;
+      }
+      setScheduleResult(detailRes.schedule);
+      setScheduleHistory(historyRes.schedules);
+    } catch (err) {
+      if (
+        !isMountedRef.current ||
+        reqId !== scheduleRequestIdRef.current ||
+        activeEventIdRef.current !== targetEventId
+      ) {
+        return;
+      }
+      setConfirmPublishSchedule(false);
+      setScheduleActionError(err.message || "Could not publish schedule.");
+      setPublishConflicts(Array.isArray(err.conflicts) ? err.conflicts : []);
+    } finally {
+      if (
+        isMountedRef.current &&
+        activeEventIdRef.current === targetEventId
+      ) {
+        setScheduleActionBusy("");
       }
     }
   }
@@ -1619,7 +1857,12 @@ export function EventDetailPage() {
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={generatingSchedule || scheduleBlockers.length > 0}
+                disabled={
+                  generatingSchedule ||
+                  scheduleLoading ||
+                  Boolean(scheduleActionBusy) ||
+                  scheduleBlockers.length > 0
+                }
                 onClick={handleGenerateSchedule}
               >
                 {generatingSchedule
@@ -1659,8 +1902,54 @@ export function EventDetailPage() {
               </div>
             )}
 
-            {generatingSchedule && (
-              <LoadingState message="Generating schedule... This may take up to 30 seconds." />
+            {(generatingSchedule || scheduleLoading) && (
+              <LoadingState
+                message={
+                  generatingSchedule
+                    ? "Generating schedule... This may take up to 30 seconds."
+                    : "Loading saved schedules..."
+                }
+              />
+            )}
+
+            {scheduleActionSuccess && (
+              <AlertBanner
+                type="success"
+                message={scheduleActionSuccess}
+                onClose={() => setScheduleActionSuccess("")}
+              />
+            )}
+
+            {scheduleActionError && (
+              <AlertBanner
+                type="error"
+                message={scheduleActionError}
+                autoHideMs={0}
+                onClose={() => {
+                  setScheduleActionError("");
+                  setPublishConflicts([]);
+                }}
+              />
+            )}
+
+            {publishConflicts.length > 0 && (
+              <div className="warning-inline" style={{ marginBottom: "var(--space-4)" }}>
+                <strong>Publishing conflicts ({publishConflicts.length}):</strong>
+                <ul style={{ margin: "var(--space-2) 0 0", paddingLeft: "var(--space-5)" }}>
+                  {publishConflicts.map((c, idx) => {
+                    const candName =
+                      c.candidateId
+                        ? candidateNameById.get(String(c.candidateId)) || `Candidate #${c.candidateId}`
+                        : null;
+                    return (
+                      <li key={`${c.assignmentId || ""}-${c.code}-${idx}`}>
+                        {candName ? `${candName}${c.roundId ? ` (${c.roundId})` : ""}: ` : ""}
+                        {c.message} [{c.code}]
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
             )}
 
             {scheduleError && (
@@ -1674,7 +1963,12 @@ export function EventDetailPage() {
                 <button
                   type="button"
                   className="btn btn-secondary"
-                  disabled={generatingSchedule || scheduleBlockers.length > 0}
+                  disabled={
+                    generatingSchedule ||
+                    scheduleLoading ||
+                    Boolean(scheduleActionBusy) ||
+                    scheduleBlockers.length > 0
+                  }
                   onClick={handleGenerateSchedule}
                 >
                   Try again
@@ -1682,8 +1976,8 @@ export function EventDetailPage() {
               </div>
             )}
 
-            {!generatingSchedule && !scheduleError && !scheduleResult && (
-              <EmptyState message="No draft schedule generated yet. Click Generate schedule to run the solver." />
+            {!generatingSchedule && !scheduleLoading && !scheduleError && !scheduleResult && (
+              <EmptyState message="No active draft schedule yet. Click Generate schedule to create and save a draft." />
             )}
           </div>
 
@@ -1691,8 +1985,14 @@ export function EventDetailPage() {
             <div className="card">
               <div className="schedule-summary-bar">
                 <div className="schedule-counts">
-                  <span className="demo-badge">
-                    Draft - not saved. It will be lost if you refresh.
+                  <span
+                    className={`status-badge ${
+                      scheduleResult.draftStatus === "published" || scheduleResult.draftStatus === "draft"
+                        ? "status-badge-active"
+                        : "status-badge-inactive"
+                    }`}
+                  >
+                    {(scheduleResult.draftStatus || "draft").replace(/^./, (c) => c.toUpperCase())} v{scheduleResult.version ?? 1}
                   </span>
                   <span className="status-badge status-badge-active">
                     Scheduled: {scheduleResult.schedule?.length || 0}
@@ -1708,17 +2008,49 @@ export function EventDetailPage() {
                   </span>
                 </div>
 
-                {(scheduleResult.status === "partial" ||
-                  scheduleResult.status === "unschedulable") && (
-                  <button
-                    type="button"
-                    className="btn btn-secondary"
-                    disabled={generatingSchedule || scheduleBlockers.length > 0}
-                    onClick={handleGenerateSchedule}
-                  >
-                    Try again
-                  </button>
-                )}
+                <div style={{ display: "flex", gap: "var(--space-2)", flexWrap: "wrap" }}>
+                  {scheduleResult.draftStatus === "draft" && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        disabled={
+                          Boolean(scheduleActionBusy) ||
+                          generatingSchedule ||
+                          scheduleLoading ||
+                          (scheduleResult.schedule?.length || 0) === 0
+                        }
+                        onClick={() => setConfirmPublishSchedule(true)}
+                      >
+                        {scheduleActionBusy === "publish" ? "Publishing..." : "Publish schedule"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        disabled={Boolean(scheduleActionBusy) || generatingSchedule || scheduleLoading}
+                        onClick={() => setConfirmDiscardSchedule(true)}
+                      >
+                        {scheduleActionBusy === "discard" ? "Discarding..." : "Discard draft"}
+                      </button>
+                    </>
+                  )}
+                  {(scheduleResult.status === "partial" ||
+                    scheduleResult.status === "unschedulable") && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={
+                        generatingSchedule ||
+                        scheduleLoading ||
+                        Boolean(scheduleActionBusy) ||
+                        scheduleBlockers.length > 0
+                      }
+                      onClick={handleGenerateSchedule}
+                    >
+                      Try again
+                    </button>
+                  )}
+                </div>
               </div>
 
               {scheduleStale && (
@@ -1813,6 +2145,53 @@ export function EventDetailPage() {
               )}
             </div>
           )}
+
+          {scheduleHistory.length > 0 && (
+            <div className="card">
+              <div className="section-header" style={{ marginBottom: "var(--space-4)" }}>
+                <div>
+                  <h3 className="card-title">Schedule history</h3>
+                  <p className="section-subtitle">
+                    Inspect previously generated drafts, published schedules, or discarded versions.
+                  </p>
+                </div>
+              </div>
+              <div className="config-list">
+                {scheduleHistory.map((item) => {
+                  const isSelected =
+                    scheduleResult &&
+                    String(scheduleResult.scheduleId) === String(item.id);
+                  return (
+                    <div key={item.id} className="config-row">
+                      <div>
+                        <strong>
+                          Version {item.version} &middot; {item.draftStatus}
+                        </strong>
+                        <p className="event-meta">
+                          Solver: {item.solverStatus}
+                          {item.createdAt ? ` · Created ${new Date(item.createdAt).toLocaleString()}` : ""}
+                          {item.publishedAt ? ` · Published ${new Date(item.publishedAt).toLocaleString()}` : ""}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        className={`btn ${isSelected ? "btn-primary" : "btn-secondary"}`}
+                        disabled={
+                          scheduleLoading ||
+                          generatingSchedule ||
+                          Boolean(scheduleActionBusy) ||
+                          isSelected
+                        }
+                        onClick={() => handleSelectScheduleVersion(item.id)}
+                      >
+                        {isSelected ? "Viewing" : "View"}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -1868,6 +2247,36 @@ export function EventDetailPage() {
         busy={removingCandidate}
         onConfirm={handleRemoveCandidate}
         onCancel={() => setCandidateToRemove(null)}
+      />
+
+      <ConfirmModal
+        open={confirmPublishSchedule}
+        title="Publish schedule draft?"
+        message={
+          scheduleResult
+            ? `Publishing Draft v${scheduleResult.version} will immediately create ${
+                scheduleResult.schedule?.length || 0
+              } confirmed booking(s) and notify participants.`
+            : ""
+        }
+        confirmLabel={scheduleActionBusy === "publish" ? "Publishing..." : "Publish schedule"}
+        busy={scheduleActionBusy === "publish"}
+        onConfirm={handlePublishSchedule}
+        onCancel={() => setConfirmPublishSchedule(false)}
+      />
+
+      <ConfirmModal
+        open={confirmDiscardSchedule}
+        title="Discard schedule draft?"
+        message={
+          scheduleResult
+            ? `Discard Draft v${scheduleResult.version}? Discarded drafts remain in history and cannot be published.`
+            : ""
+        }
+        confirmLabel={scheduleActionBusy === "discard" ? "Discarding..." : "Discard draft"}
+        busy={scheduleActionBusy === "discard"}
+        onConfirm={handleDiscardSchedule}
+        onCancel={() => setConfirmDiscardSchedule(false)}
       />
 
       <ConfirmModal
