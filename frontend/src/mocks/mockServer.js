@@ -214,10 +214,66 @@ function parseMockToken(authHeader) {
 export async function handleMockRequest(path, options = {}) {
   await delay();
 
+  const [pathname, queryString = ""] = path.split("?");
+  const searchParams = new URLSearchParams(queryString);
   const method = (options.method || "GET").toUpperCase();
   const headers = options.headers || {};
   const body = options.body ? JSON.parse(options.body) : undefined;
   const users = loadUsers();
+
+  if (pathname === "/api/candidates" && method === "GET") {
+    const authHeader = headers.Authorization || headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return jsonResponse(401, {
+        message: "Access denied. Please provide a valid token.",
+      });
+    }
+
+    const decoded = parseMockToken(authHeader);
+    if (!decoded) {
+      return jsonResponse(401, {
+        message: "Invalid or expired token.",
+      });
+    }
+
+    if (decoded.role !== "coordinator") {
+      return jsonResponse(403, {
+        message: "You do not have permission to access this resource.",
+      });
+    }
+
+    const rawSearch = searchParams.get("search") ?? searchParams.get("q");
+    if (typeof rawSearch !== "string") {
+      return eventError(
+        400,
+        "INVALID_SEARCH",
+        "Provide a search query string of at least 2 characters."
+      );
+    }
+
+    const trimmed = rawSearch.trim();
+    if (trimmed.length < 2 || trimmed.length > 100) {
+      return eventError(
+        400,
+        "INVALID_SEARCH",
+        "search must be between 2 and 100 characters."
+      );
+    }
+
+    const needle = trimmed.toLowerCase();
+    const matches = users
+      .filter(
+        (u) =>
+          u.role === "candidate" &&
+          (u.name.toLowerCase().includes(needle) ||
+            u.email.toLowerCase().includes(needle))
+      )
+      .sort((a, b) => a.name.localeCompare(b.name) || a.id - b.id)
+      .slice(0, 20)
+      .map(({ id, name, email }) => ({ id, name, email }));
+
+    return jsonResponse(200, { candidates: matches });
+  }
 
   if (path === "/api/auth/register" && method === "POST") {
     const { name, email, password, role } = body || {};

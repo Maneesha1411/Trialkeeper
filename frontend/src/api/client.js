@@ -415,7 +415,6 @@ export const api = {
     });
   },
 
-  // PROPOSED API - not in backend yet
   async getCandidateAvailability(eventId) {
     const data = await request(`/api/events/${eventId}/my-availability`, {
       method: "GET",
@@ -428,7 +427,6 @@ export const api = {
     };
   },
 
-  // PROPOSED API - not in backend yet
   async createCandidateAvailability(eventId, { startTime, endTime }) {
     const data = await request(`/api/events/${eventId}/my-availability`, {
       method: "POST",
@@ -441,7 +439,6 @@ export const api = {
     };
   },
 
-  // PROPOSED API - not in backend yet
   async deleteCandidateAvailability(eventId, slotId) {
     const data = await request(
       `/api/events/${eventId}/my-availability/${slotId}`,
@@ -455,7 +452,6 @@ export const api = {
     };
   },
 
-  // PROPOSED API - not in backend yet
   async getEventSlots(eventId) {
     const data = await request(`/api/events/${eventId}/slots`, {
       method: "GET",
@@ -472,7 +468,6 @@ export const api = {
     };
   },
 
-  // PROPOSED API - not in backend yet
   async getMyBookings() {
     const data = await request("/api/bookings/me", {
       method: "GET",
@@ -487,6 +482,16 @@ export const api = {
             endTime: b.endTime,
           }))
         : [],
+    };
+  },
+
+  async searchCandidates(query) {
+    const data = await request(
+      `/api/candidates?search=${encodeURIComponent(query)}`,
+      { method: "GET" }
+    );
+    return {
+      candidates: Array.isArray(data.candidates) ? data.candidates : [],
     };
   },
 
