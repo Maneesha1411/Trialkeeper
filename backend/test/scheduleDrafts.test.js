@@ -191,6 +191,51 @@ const runReadQuery = async (sql, values = [], targetDb = db) => {
   if (normalized.includes("SELECT DISTINCT u.id AS interviewer_id")) {
     return { rows: targetDb.interviewers };
   }
+  if (normalized.includes("FROM rooms r WHERE NOT EXISTS")) {
+    const scheduleId = String(values[0]);
+    const assignmentId = String(values[1]);
+    const reqStart = Date.parse(values[2]);
+    const reqEnd = Date.parse(values[3]);
+    const rows = (targetDb.rooms || [])
+      .filter((room) => {
+        const draftOverlap = targetDb.assignments.some(
+          (a) =>
+            String(a.schedule_id) === scheduleId &&
+            String(a.id) !== assignmentId &&
+            a.room_id !== null &&
+            a.room_id !== undefined &&
+            String(a.room_id) === String(room.id) &&
+            Date.parse(a.start_time) < reqEnd &&
+            Date.parse(a.end_time) > reqStart
+        );
+        if (draftOverlap) return false;
+        const bookingOverlap = (targetDb.bookings || []).some(
+          (b) =>
+            (b.status || "confirmed") === "confirmed" &&
+            b.room_id !== null &&
+            b.room_id !== undefined &&
+            String(b.room_id) === String(room.id) &&
+            Date.parse(b.start_time) < reqEnd &&
+            Date.parse(b.end_time) > reqStart
+        );
+        if (bookingOverlap) return false;
+        const holdOverlap = (targetDb.holds || []).some(
+          (h) =>
+            h.room_id !== null &&
+            h.room_id !== undefined &&
+            String(h.room_id) === String(room.id) &&
+            Date.parse(h.start_time) < reqEnd &&
+            Date.parse(h.end_time) > reqStart
+        );
+        return !holdOverlap;
+      })
+      .sort(
+        (a, b) =>
+          String(a.name).toLowerCase().localeCompare(String(b.name).toLowerCase()) ||
+          Number(a.id) - Number(b.id)
+      );
+    return { rows };
+  }
   if (normalized.includes("FROM interview_bookings")) {
     return { rows: targetDb.conflicts };
   }
@@ -235,6 +280,12 @@ const runReadQuery = async (sql, values = [], targetDb = db) => {
       .filter((s) => String(s.event_id) === String(values[0]))
       .sort((a, b) => b.version - a.version);
     return { rows };
+  }
+  if (normalized.includes("FROM schedule_assignments WHERE id = $1 AND schedule_id = $2")) {
+    const found = targetDb.assignments.find(
+      (a) => String(a.id) === String(values[0]) && String(a.schedule_id) === String(values[1])
+    );
+    return { rows: found ? [found] : [] };
   }
   if (normalized.includes("FROM schedule_assignments")) {
     const rows = targetDb.assignments
@@ -393,6 +444,75 @@ beforeEach(() => {
           };
           db.schedules.push(row);
           return { rows: [{ ...row }] };
+        }
+        if (normalized.includes("FROM schedules s JOIN events e ON e.id = s.event_id") && normalized.includes("FOR UPDATE OF s")) {
+          const found = db.schedules.find((s) => {
+            const ev = db.events.find((e) => String(e.id) === String(s.event_id));
+            return (
+              String(s.id) === String(values[0]) &&
+              ev &&
+              Number(ev.coordinator_id) === Number(values[1])
+            );
+          });
+          return { rows: found ? [{ id: found.id, status: found.status }] : [] };
+        }
+        if (normalized.includes("FROM schedule_assignments") && normalized.includes("FOR UPDATE")) {
+          const found = db.assignments.find(
+            (a) => String(a.id) === String(values[0]) && String(a.schedule_id) === String(values[1])
+          );
+          return { rows: found ? [{ ...found }] : [] };
+        }
+        if (normalized.includes("FROM rooms WHERE id = $1 FOR SHARE")) {
+          const found = (db.rooms || []).find((r) => String(r.id) === String(values[0]));
+          return { rows: found ? [{ id: found.id, name: found.name }] : [] };
+        }
+        if (normalized.includes("FROM schedule_assignments sa") && normalized.includes("UNION ALL")) {
+          const scheduleId = String(values[0]);
+          const assignmentId = String(values[1]);
+          const roomId = String(values[2]);
+          const reqStart = Date.parse(values[3]);
+          const reqEnd = Date.parse(values[4]);
+          const hasDraftConflict = db.assignments.some(
+            (a) =>
+              String(a.schedule_id) === scheduleId &&
+              String(a.id) !== assignmentId &&
+              a.room_id !== null &&
+              a.room_id !== undefined &&
+              String(a.room_id) === roomId &&
+              Date.parse(a.start_time) < reqEnd &&
+              Date.parse(a.end_time) > reqStart
+          );
+          const hasBookingConflict = (db.bookings || []).some(
+            (b) =>
+              (b.status || "confirmed") === "confirmed" &&
+              b.room_id !== null &&
+              b.room_id !== undefined &&
+              String(b.room_id) === roomId &&
+              Date.parse(b.start_time) < reqEnd &&
+              Date.parse(b.end_time) > reqStart
+          );
+          const hasHoldConflict = (db.holds || []).some(
+            (h) =>
+              h.room_id !== null &&
+              h.room_id !== undefined &&
+              String(h.room_id) === roomId &&
+              Date.parse(h.start_time) < reqEnd &&
+              Date.parse(h.end_time) > reqStart
+          );
+          return {
+            rows: hasDraftConflict || hasBookingConflict || hasHoldConflict ? [{ "?column?": 1 }] : [],
+          };
+        }
+        if (normalized.startsWith("UPDATE schedule_assignments SET room_id = $1")) {
+          const idx = db.assignments.findIndex(
+            (a) => String(a.id) === String(values[1]) && String(a.schedule_id) === String(values[2])
+          );
+          if (idx < 0) return { rows: [] };
+          db.assignments[idx] = {
+            ...db.assignments[idx],
+            room_id: values[0] === null ? null : String(values[0]),
+          };
+          return { rows: [{ ...db.assignments[idx] }] };
         }
         if (normalized.includes("FROM rooms") && normalized.includes("FOR SHARE")) {
           const requestedIds = new Set((values[0] || []).map((id) => String(id)));
@@ -1493,4 +1613,313 @@ test("rejects invalid or missing roomId during draft persistence and rolls back 
   );
   assert.equal(db.schedules.length, 0);
   assert.equal(db.assignments.length, 0);
+});
+
+test("available-rooms excludes overlapping draft assignments, bookings, and holds while keeping own and adjacent rooms", async () => {
+  db.rooms = [
+    { id: 1, name: "Alpha", location: "Floor 1", capacity: 4 },
+    { id: 2, name: "Beta", location: "Floor 2", capacity: 6 },
+    { id: 3, name: "Gamma", location: "Floor 3", capacity: 2 },
+    { id: 4, name: "Delta", location: "Floor 4", capacity: 8 },
+  ];
+  db.schedules.push({
+    id: "1",
+    event_id: "5",
+    created_by: 1,
+    status: "draft",
+    solver_status: "success",
+    message: "ok",
+    version: 1,
+    published_at: null,
+    published_by: null,
+    created_at: "2027-01-01T00:00:00.000Z",
+    updated_at: "2027-01-01T00:00:00.000Z",
+  });
+  db.assignments.push(
+    {
+      id: "10",
+      schedule_id: "1",
+      event_id: "5",
+      round_id: "screen",
+      candidate_id: "21",
+      interviewer_id: "31",
+      availability_id: "101",
+      room_id: "1",
+      start_time: "2027-01-04T09:00:00.000Z",
+      end_time: "2027-01-04T09:30:00.000Z",
+      created_at: "2027-01-01T00:00:00.000Z",
+    },
+    {
+      // Overlaps 09:00-09:30 in room 2
+      id: "11",
+      schedule_id: "1",
+      event_id: "5",
+      round_id: "tech",
+      candidate_id: "22",
+      interviewer_id: "31",
+      availability_id: "101",
+      room_id: "2",
+      start_time: "2027-01-04T09:15:00.000Z",
+      end_time: "2027-01-04T09:45:00.000Z",
+      created_at: "2027-01-01T00:00:00.000Z",
+    },
+    {
+      // Adjacent [09:30, 10:00) in room 4 — half-open interval does NOT overlap [09:00, 09:30)
+      id: "12",
+      schedule_id: "1",
+      event_id: "5",
+      round_id: "final",
+      candidate_id: "23",
+      interviewer_id: "31",
+      availability_id: "101",
+      room_id: "4",
+      start_time: "2027-01-04T09:30:00.000Z",
+      end_time: "2027-01-04T10:00:00.000Z",
+      created_at: "2027-01-01T00:00:00.000Z",
+    }
+  );
+  // Confirmed booking in room 3 overlapping [09:00, 09:30)
+  db.bookings = [
+    {
+      id: "50",
+      room_id: "3",
+      status: "confirmed",
+      start_time: "2027-01-04T08:45:00.000Z",
+      end_time: "2027-01-04T09:15:00.000Z",
+    },
+  ];
+  // Active hold in room 4 is adjacent [08:30, 09:00), so room 4 remains free
+  db.holds = [
+    {
+      id: "60",
+      room_id: "4",
+      start_time: "2027-01-04T08:30:00.000Z",
+      end_time: "2027-01-04T09:00:00.000Z",
+    },
+  ];
+
+  const res = await request(
+    "GET",
+    "/api/schedules/1/assignments/10/available-rooms",
+    { token: tokenFor(1, "coordinator") }
+  );
+  const body = await res.json();
+
+  assert.equal(res.status, 200);
+  assert.equal(body.scheduleId, "1");
+  assert.equal(body.assignmentId, "10");
+  assert.equal(body.currentRoomId, "1");
+  assert.deepEqual(
+    body.rooms.map((r) => ({ id: r.id, name: r.name, capacity: r.capacity })),
+    [
+      { id: "1", name: "Alpha", capacity: 4 },
+      { id: "4", name: "Delta", capacity: 8 },
+    ]
+  );
+
+  // Active hold overlapping [09:00, 09:30) in room 4 excludes room 4
+  db.holds.push({
+    id: "61",
+    room_id: "4",
+    start_time: "2027-01-04T09:00:00.000Z",
+    end_time: "2027-01-04T09:30:00.000Z",
+  });
+  const resAfterHold = await request(
+    "GET",
+    "/api/schedules/1/assignments/10/available-rooms",
+    { token: tokenFor(1, "coordinator") }
+  );
+  const bodyAfterHold = await resAfterHold.json();
+  assert.deepEqual(
+    bodyAfterHold.rooms.map((r) => r.id),
+    ["1"]
+  );
+});
+
+test("available-rooms and room update enforce coordinator ownership, draft status, and validation", async () => {
+  db.rooms = [{ id: 1, name: "Alpha", location: "Floor 1", capacity: 4 }];
+  db.schedules.push({
+    id: "1",
+    event_id: "5",
+    created_by: 1,
+    status: "published",
+    solver_status: "success",
+    message: "ok",
+    version: 1,
+    published_at: "2027-01-02T00:00:00.000Z",
+    published_by: 1,
+    created_at: "2027-01-01T00:00:00.000Z",
+    updated_at: "2027-01-02T00:00:00.000Z",
+  });
+  db.assignments.push({
+    id: "10",
+    schedule_id: "1",
+    event_id: "5",
+    round_id: "screen",
+    candidate_id: "21",
+    interviewer_id: "31",
+    availability_id: "101",
+    room_id: "1",
+    start_time: "2027-01-04T09:00:00.000Z",
+    end_time: "2027-01-04T09:30:00.000Z",
+    created_at: "2027-01-01T00:00:00.000Z",
+  });
+
+  // Non-coordinator rejected
+  const candRes = await request(
+    "GET",
+    "/api/schedules/1/assignments/10/available-rooms",
+    { token: tokenFor(21, "candidate") }
+  );
+  assert.equal(candRes.status, 403);
+
+  // Other coordinator cannot access
+  const otherRes = await request(
+    "GET",
+    "/api/schedules/1/assignments/10/available-rooms",
+    { token: tokenFor(2, "coordinator") }
+  );
+  assert.equal(otherRes.status, 404);
+
+  // Published schedule cannot be viewed or edited
+  const pubAvailRes = await request(
+    "GET",
+    "/api/schedules/1/assignments/10/available-rooms",
+    { token: tokenFor(1, "coordinator") }
+  );
+  assert.equal(pubAvailRes.status, 409);
+  assert.equal((await pubAvailRes.json()).error.code, "SCHEDULE_NOT_EDITABLE");
+
+  const pubPatchRes = await request(
+    "PATCH",
+    "/api/schedules/1/assignments/10/room",
+    { token: tokenFor(1, "coordinator"), body: { roomId: null } }
+  );
+  assert.equal(pubPatchRes.status, 409);
+  assert.equal((await pubPatchRes.json()).error.code, "SCHEDULE_NOT_EDITABLE");
+
+  // Invalid IDs & bodies
+  const badIdRes = await request(
+    "PATCH",
+    "/api/schedules/1/assignments/abc/room",
+    { token: tokenFor(1, "coordinator"), body: { roomId: "1" } }
+  );
+  assert.equal(badIdRes.status, 400);
+
+  const badBodyRes = await request(
+    "PATCH",
+    "/api/schedules/1/assignments/10/room",
+    { token: tokenFor(1, "coordinator"), body: { roomId: "1", extra: true } }
+  );
+  assert.equal(badBodyRes.status, 400);
+});
+
+test("PATCH assignment room updates draft room, clears room, and rejects conflicts with rollback", async () => {
+  db.rooms = [
+    { id: 1, name: "Alpha", location: "Floor 1", capacity: 4 },
+    { id: 2, name: "Beta", location: "Floor 2", capacity: 6 },
+    { id: 3, name: "Gamma", location: "Floor 3", capacity: 2 },
+  ];
+  db.schedules.push({
+    id: "1",
+    event_id: "5",
+    created_by: 1,
+    status: "draft",
+    solver_status: "success",
+    message: "ok",
+    version: 1,
+    published_at: null,
+    published_by: null,
+    created_at: "2027-01-01T00:00:00.000Z",
+    updated_at: "2027-01-01T00:00:00.000Z",
+  });
+  db.assignments.push(
+    {
+      id: "10",
+      schedule_id: "1",
+      event_id: "5",
+      round_id: "screen",
+      candidate_id: "21",
+      interviewer_id: "31",
+      availability_id: "101",
+      room_id: "1",
+      start_time: "2027-01-04T09:00:00.000Z",
+      end_time: "2027-01-04T09:30:00.000Z",
+      created_at: "2027-01-01T00:00:00.000Z",
+    },
+    {
+      id: "11",
+      schedule_id: "1",
+      event_id: "5",
+      round_id: "tech",
+      candidate_id: "22",
+      interviewer_id: "31",
+      availability_id: "101",
+      room_id: "3",
+      start_time: "2027-01-04T09:00:00.000Z",
+      end_time: "2027-01-04T09:30:00.000Z",
+      created_at: "2027-01-01T00:00:00.000Z",
+    }
+  );
+
+  // Valid update to room 2
+  const okRes = await request(
+    "PATCH",
+    "/api/schedules/1/assignments/10/room",
+    { token: tokenFor(1, "coordinator"), body: { roomId: "2" } }
+  );
+  const okBody = await okRes.json();
+  assert.equal(okRes.status, 200);
+  assert.equal(okBody.assignment.roomId, "2");
+  assert.equal(okBody.assignment.roomName, "Beta");
+  assert.equal(db.assignments[0].room_id, "2");
+
+  // Conflicting draft assignment room 3 rejected and rolled back
+  const conflictRes = await request(
+    "PATCH",
+    "/api/schedules/1/assignments/10/room",
+    { token: tokenFor(1, "coordinator"), body: { roomId: "3" } }
+  );
+  assert.equal(conflictRes.status, 409);
+  assert.equal((await conflictRes.json()).error.code, "ROOM_CONFLICT");
+  assert.equal(db.assignments[0].room_id, "2");
+
+  // Unknown room 999 returns 404 ROOM_NOT_FOUND
+  const missingRoomRes = await request(
+    "PATCH",
+    "/api/schedules/1/assignments/10/room",
+    { token: tokenFor(1, "coordinator"), body: { roomId: "999" } }
+  );
+  assert.equal(missingRoomRes.status, 404);
+  assert.equal((await missingRoomRes.json()).error.code, "ROOM_NOT_FOUND");
+  assert.equal(db.assignments[0].room_id, "2");
+
+  // DB 23P01 constraint mapped to 409 ROOM_CONFLICT
+  injectFailure = {
+    match: (sql) => sql.startsWith("UPDATE schedule_assignments SET room_id = $1"),
+    error: Object.assign(new Error("gist room overlap"), {
+      code: "23P01",
+      constraint: "schedule_assignments_room_no_overlap",
+    }),
+  };
+  const gistRes = await request(
+    "PATCH",
+    "/api/schedules/1/assignments/10/room",
+    { token: tokenFor(1, "coordinator"), body: { roomId: "1" } }
+  );
+  assert.equal(gistRes.status, 409);
+  assert.equal((await gistRes.json()).error.code, "ROOM_CONFLICT");
+  assert.equal(db.assignments[0].room_id, "2");
+
+  // Clearing room (roomId: null) succeeds
+  const clearRes = await request(
+    "PATCH",
+    "/api/schedules/1/assignments/10/room",
+    { token: tokenFor(1, "coordinator"), body: { roomId: null } }
+  );
+  const clearBody = await clearRes.json();
+  assert.equal(clearRes.status, 200);
+  assert.equal(clearBody.assignment.roomId, null);
+  assert.equal(clearBody.assignment.roomName, null);
+  assert.equal(db.assignments[0].room_id, null);
 });

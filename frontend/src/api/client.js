@@ -559,6 +559,74 @@ export const api = {
     };
   },
 
+  async getAssignmentAvailableRooms(scheduleId, assignmentId) {
+    const data = await request(
+      `/api/schedules/${encodeURIComponent(scheduleId)}/assignments/${encodeURIComponent(
+        assignmentId
+      )}/available-rooms`,
+      { method: "GET" }
+    );
+    return {
+      scheduleId: String(data.scheduleId ?? scheduleId),
+      assignmentId: String(data.assignmentId ?? assignmentId),
+      currentRoomId:
+        data.currentRoomId !== undefined && data.currentRoomId !== null
+          ? String(data.currentRoomId)
+          : null,
+      rooms: Array.isArray(data.rooms)
+        ? data.rooms.map((r) => ({
+            id: String(r.id),
+            name: r.name,
+            location: r.location ?? "",
+            capacity: Number(r.capacity ?? 1),
+          }))
+        : [],
+    };
+  },
+
+  async updateAssignmentRoom(scheduleId, assignmentId, roomId) {
+    const normalizedRoomId =
+      roomId === null || roomId === undefined ? null : String(roomId);
+    const data = await request(
+      `/api/schedules/${encodeURIComponent(scheduleId)}/assignments/${encodeURIComponent(
+        assignmentId
+      )}/room`,
+      {
+        method: "PATCH",
+        body: { roomId: normalizedRoomId },
+      }
+    );
+    const a = data.assignment || {};
+    return {
+      message: data.message,
+      assignment: {
+        ...a,
+        id: a.id !== undefined && a.id !== null ? String(a.id) : String(assignmentId),
+        scheduleId:
+          a.scheduleId !== undefined && a.scheduleId !== null
+            ? String(a.scheduleId)
+            : String(scheduleId),
+        eventId:
+          a.eventId !== undefined && a.eventId !== null ? String(a.eventId) : null,
+        candidateId:
+          a.candidateId !== undefined && a.candidateId !== null
+            ? String(a.candidateId)
+            : null,
+        interviewerId:
+          a.interviewerId !== undefined && a.interviewerId !== null
+            ? String(a.interviewerId)
+            : null,
+        availabilityId:
+          a.availabilityId !== undefined && a.availabilityId !== null
+            ? String(a.availabilityId)
+            : null,
+        roomId:
+          a.roomId !== undefined && a.roomId !== null ? String(a.roomId) : null,
+        roomName: a.roomName ?? null,
+      },
+    };
+  },
+
   async getCandidateAvailability(eventId) {
     const data = await request(`/api/events/${eventId}/my-availability`, {
       method: "GET",

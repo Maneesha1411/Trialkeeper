@@ -283,3 +283,352 @@ test("mockServer supports full draft, history, discard, conflict, and publish wo
   assert.equal(oldRes.status, 200);
   assert.equal((await oldRes.json()).schedule.status, "discarded");
 });
+
+test("client getAssignmentAvailableRooms and updateAssignmentRoom send expected requests and preserve errors", async () => {
+  const seen = [];
+  globalThis.fetch = async (url, options) => {
+    seen.push({ url, options });
+    if (url.endsWith("/api/schedules/10/assignments/99/available-rooms")) {
+      return new Response(
+        JSON.stringify({
+          scheduleId: "10",
+          assignmentId: "99",
+          currentRoomId: "2",
+          rooms: [
+            { id: "2", name: "Room Beta", location: "Floor 2", capacity: 4 },
+            { id: "5", name: "Room Echo", location: "Floor 5", capacity: 8 },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (url.endsWith("/api/schedules/10/assignments/99/room")) {
+      const parsedBody = JSON.parse(options.body);
+      if (parsedBody.roomId === "3") {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: "ROOM_CONFLICT",
+              message: "Selected room is not available for this interview interval.",
+            },
+          }),
+          { status: 409, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (parsedBody.roomId === "4") {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: "SCHEDULE_NOT_EDITABLE",
+              message: "Only draft schedule assignments can be edited.",
+            },
+          }),
+          { status: 409, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          message: "Assignment room updated successfully.",
+          assignment: {
+            id: "99",
+            scheduleId: "10",
+            eventId: "5",
+            roundId: "screen",
+            candidateId: "21",
+            interviewerId: "2",
+            availabilityId: "101",
+            roomId: parsedBody.roomId,
+            roomName: parsedBody.roomId === null ? null : "Room Echo",
+            startTime: "2027-01-04T09:00:00.000Z",
+            endTime: "2027-01-04T09:30:00.000Z",
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  const avail = await api.getAssignmentAvailableRooms("10", "99");
+  assert.equal(seen[0].options.method, "GET");
+  assert.equal(avail.currentRoomId, "2");
+  assert.equal(avail.rooms.length, 2);
+  assert.equal(avail.rooms[1].id, "5");
+
+  const updated = await api.updateAssignmentRoom("10", "99", "5");
+  assert.equal(seen[1].options.method, "PATCH");
+  assert.deepEqual(JSON.parse(seen[1].options.body), { roomId: "5" });
+  assert.equal(updated.assignment.roomId, "5");
+  assert.equal(updated.assignment.roomName, "Room Echo");
+
+  const cleared = await api.updateAssignmentRoom("10", "99", null);
+  assert.deepEqual(JSON.parse(seen[2].options.body), { roomId: null });
+  assert.equal(cleared.assignment.roomId, null);
+  assert.equal(cleared.assignment.roomName, null);
+
+  await assert.rejects(
+    () => api.updateAssignmentRoom("10", "99", "3"),
+    (err) => err instanceof ApiError && err.status === 409 && err.code === "ROOM_CONFLICT"
+  );
+  await assert.rejects(
+    () => api.updateAssignmentRoom("10", "99", "4"),
+    (err) =>
+      err instanceof ApiError && err.status === 409 && err.code === "SCHEDULE_NOT_EDITABLE"
+  );
+});
+
+test("mockServer enforces room availability across draft assignments, bookings, holds, and back-to-back slots", async () => {
+  const authHeader = { Authorization: `Bearer ${makeMockToken(3, "coordinator")}` };
+
+  globalThis.sessionStorage.setItem(
+    "trialkeeper_mock_rooms",
+    JSON.stringify([
+      { id: "1", name: "Alpha", location: "F1", capacity: 4 },
+      { id: "2", name: "Beta", location: "F2", capacity: 6 },
+      { id: "3", name: "Gamma", location: "F3", capacity: 2 },
+      { id: "4", name: "Delta", location: "F4", capacity: 8 },
+    ])
+  );
+  globalThis.sessionStorage.setItem(
+    "trialkeeper_mock_schedules",
+    JSON.stringify([
+      {
+        id: "1",
+        eventId: "1",
+        version: 1,
+        status: "draft",
+        solverStatus: "success",
+        message: "ok",
+        assignments: [
+          {
+            id: "10",
+            scheduleId: "1",
+            eventId: "1",
+            roundId: "screen",
+            candidateId: "1",
+            interviewerId: "2",
+            roomId: "1",
+            roomName: "Alpha",
+            startTime: "2027-01-12T09:00:00.000Z",
+            endTime: "2027-01-12T09:30:00.000Z",
+          },
+          {
+            id: "11",
+            scheduleId: "1",
+            eventId: "1",
+            roundId: "tech",
+            candidateId: "4",
+            interviewerId: "2",
+            roomId: "2",
+            roomName: "Beta",
+            startTime: "2027-01-12T09:15:00.000Z",
+            endTime: "2027-01-12T09:45:00.000Z",
+          },
+          {
+            // Back-to-back [09:30, 10:00) in room 4 — allowed for [09:00, 09:30)
+            id: "12",
+            scheduleId: "1",
+            eventId: "1",
+            roundId: "final",
+            candidateId: "5",
+            interviewerId: "2",
+            roomId: "4",
+            roomName: "Delta",
+            startTime: "2027-01-12T09:30:00.000Z",
+            endTime: "2027-01-12T10:00:00.000Z",
+          },
+        ],
+        unscheduled: [],
+      },
+      {
+        id: "2",
+        eventId: "1",
+        version: 2,
+        status: "published",
+        solverStatus: "success",
+        message: "ok",
+        assignments: [
+          {
+            id: "20",
+            scheduleId: "2",
+            eventId: "1",
+            roundId: "screen",
+            candidateId: "1",
+            interviewerId: "2",
+            roomId: "1",
+            roomName: "Alpha",
+            startTime: "2027-01-13T09:00:00.000Z",
+            endTime: "2027-01-13T09:30:00.000Z",
+          },
+        ],
+        unscheduled: [],
+      },
+    ])
+  );
+  globalThis.sessionStorage.setItem(
+    "trialkeeper_mock_bookings",
+    JSON.stringify([
+      {
+        id: "50",
+        roomId: "3",
+        status: "confirmed",
+        startTime: "2027-01-12T08:45:00.000Z",
+        endTime: "2027-01-12T09:15:00.000Z",
+      },
+    ])
+  );
+  globalThis.sessionStorage.setItem(
+    "trialkeeper_mock_holds",
+    JSON.stringify([
+      {
+        id: "60",
+        roomId: "4",
+        startTime: "2027-01-12T08:30:00.000Z",
+        endTime: "2027-01-12T09:00:00.000Z",
+        expiresAt: new Date(Date.now() + 300_000).toISOString(),
+      },
+    ])
+  );
+
+  // Available rooms keep own room (1) and back-to-back room (4), exclude draft (2) and booking (3)
+  const availRes = await handleMockRequest(
+    "/api/schedules/1/assignments/10/available-rooms",
+    { method: "GET", headers: authHeader }
+  );
+  assert.equal(availRes.status, 200);
+  const availBody = await availRes.json();
+  assert.deepEqual(
+    availBody.rooms.map((r) => r.id),
+    ["1", "4"]
+  );
+
+  // Active overlapping hold excludes room 4
+  globalThis.sessionStorage.setItem(
+    "trialkeeper_mock_holds",
+    JSON.stringify([
+      {
+        id: "61",
+        roomId: "4",
+        startTime: "2027-01-12T09:00:00.000Z",
+        endTime: "2027-01-12T09:30:00.000Z",
+        expiresAt: new Date(Date.now() + 300_000).toISOString(),
+      },
+    ])
+  );
+  const availAfterHold = await (
+    await handleMockRequest(
+      "/api/schedules/1/assignments/10/available-rooms",
+      { method: "GET", headers: authHeader }
+    )
+  ).json();
+  assert.deepEqual(
+    availAfterHold.rooms.map((r) => r.id),
+    ["1"]
+  );
+
+  // Clear hold, update room 10 -> 4, and verify persisted on subsequent GET /api/schedules/1
+  globalThis.sessionStorage.setItem("trialkeeper_mock_holds", "[]");
+  const patchRes = await handleMockRequest(
+    "/api/schedules/1/assignments/10/room",
+    {
+      method: "PATCH",
+      headers: { ...authHeader, "Content-Type": "application/json" },
+      body: JSON.stringify({ roomId: "4" }),
+    }
+  );
+  assert.equal(patchRes.status, 200);
+  assert.equal((await patchRes.json()).assignment.roomName, "Delta");
+
+  const readBack = await (
+    await handleMockRequest("/api/schedules/1", {
+      method: "GET",
+      headers: authHeader,
+    })
+  ).json();
+  assert.equal(readBack.schedule.assignments[0].roomId, "4");
+  assert.equal(readBack.schedule.assignments[0].roomName, "Delta");
+
+  // Missing assignment, missing room, and non-draft schedule return expected errors
+  const missingAssign = await handleMockRequest(
+    "/api/schedules/1/assignments/999/room",
+    {
+      method: "PATCH",
+      headers: { ...authHeader, "Content-Type": "application/json" },
+      body: JSON.stringify({ roomId: "1" }),
+    }
+  );
+  assert.equal(missingAssign.status, 404);
+  assert.equal((await missingAssign.json()).error.code, "ASSIGNMENT_NOT_FOUND");
+
+  const missingRoom = await handleMockRequest(
+    "/api/schedules/1/assignments/10/room",
+    {
+      method: "PATCH",
+      headers: { ...authHeader, "Content-Type": "application/json" },
+      body: JSON.stringify({ roomId: "999" }),
+    }
+  );
+  assert.equal(missingRoom.status, 404);
+  assert.equal((await missingRoom.json()).error.code, "ROOM_NOT_FOUND");
+
+  const nonDraft = await handleMockRequest(
+    "/api/schedules/2/assignments/20/room",
+    {
+      method: "PATCH",
+      headers: { ...authHeader, "Content-Type": "application/json" },
+      body: JSON.stringify({ roomId: null }),
+    }
+  );
+  assert.equal(nonDraft.status, 409);
+  assert.equal((await nonDraft.json()).error.code, "SCHEDULE_NOT_EDITABLE");
+});
+
+test("generate -> getScheduleById -> manual room update -> publish propagates new room to booking", async () => {
+  const authHeader = { Authorization: `Bearer ${makeMockToken(3, "coordinator")}` };
+
+  const genRes = await handleMockRequest("/api/schedules/generate", {
+    method: "POST",
+    headers: { ...authHeader, "Content-Type": "application/json" },
+    body: JSON.stringify({ eventId: "1" }),
+  });
+  assert.equal(genRes.status, 200);
+  const generated = await genRes.json();
+
+  const detailRes = await handleMockRequest(`/api/schedules/${generated.scheduleId}`, {
+    method: "GET",
+    headers: authHeader,
+  });
+  assert.equal(detailRes.status, 200);
+  const detail = await detailRes.json();
+  const firstAssignment = detail.schedule.assignments[0];
+  assert.match(String(firstAssignment.id), /^[1-9]\d*$/);
+
+  const availRes = await handleMockRequest(
+    `/api/schedules/${generated.scheduleId}/assignments/${firstAssignment.id}/available-rooms`,
+    { method: "GET", headers: authHeader }
+  );
+  assert.equal(availRes.status, 200);
+  const avail = await availRes.json();
+  assert.ok(avail.rooms.length >= 2);
+  const alternateRoom = avail.rooms.find((r) => r.id !== firstAssignment.roomId);
+  assert.ok(alternateRoom);
+
+  const patchRes = await handleMockRequest(
+    `/api/schedules/${generated.scheduleId}/assignments/${firstAssignment.id}/room`,
+    {
+      method: "PATCH",
+      headers: { ...authHeader, "Content-Type": "application/json" },
+      body: JSON.stringify({ roomId: alternateRoom.id }),
+    }
+  );
+  assert.equal(patchRes.status, 200);
+
+  const pubRes = await handleMockRequest(
+    `/api/schedules/${generated.scheduleId}/publish`,
+    { method: "POST", headers: authHeader }
+  );
+  assert.equal(pubRes.status, 200);
+  const pubBody = await pubRes.json();
+  assert.equal(pubBody.bookings[0].roomId, alternateRoom.id);
+  assert.equal(pubBody.bookings[0].roomName, alternateRoom.name);
+});

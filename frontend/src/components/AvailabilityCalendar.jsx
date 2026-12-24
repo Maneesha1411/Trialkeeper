@@ -451,7 +451,7 @@ export function AvailabilityCalendar({
             timeZone="local"
             allDaySlot={false}
             scrollTime="08:00:00"
-            height={560}
+            height={isMobile ? "auto" : 560}
             dayHeaderContent={formatDayHeader}
             selectable={!readOnly}
             selectMirror={!readOnly}
@@ -487,7 +487,7 @@ export function AvailabilityCalendar({
             <p className="form-hint" style={{ marginBottom: "var(--space-4)" }}>
               {fromDrag
                 ? "Adjust the selected times below or cancel."
-                : "Times are shown in your local timezone."}
+                : "Times are shown in your local timezone. Keyboard users can add slots directly using the date and time fields below."}
             </p>
 
             <form className="form-stack" onSubmit={handleCreateSubmit}>

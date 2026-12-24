@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { Link, Navigate, useLocation, useNavigate } from "react-router-dom";
 import { USE_MOCKS } from "../api/client";
 import { getHomePathForRole, useAuth } from "../context/AuthContext";
@@ -25,6 +25,7 @@ export function LoginPage() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const errorId = useId();
 
   const registeredMessage = location.state?.registeredMessage || "";
   const fromLocation = location.state?.from;
@@ -87,7 +88,7 @@ export function LoginPage() {
         )}
 
         {error && (
-          <div className="alert alert-error" role="alert">
+          <div id={errorId} className="alert alert-error" role="alert">
             {error}
           </div>
         )}
@@ -105,6 +106,8 @@ export function LoginPage() {
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="you@example.com"
+              aria-invalid={Boolean(error)}
+              aria-describedby={error ? errorId : undefined}
               required
             />
           </div>
@@ -121,6 +124,8 @@ export function LoginPage() {
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="Enter your password"
+              aria-invalid={Boolean(error)}
+              aria-describedby={error ? errorId : undefined}
               required
             />
           </div>

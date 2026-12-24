@@ -29,6 +29,7 @@ export function InterviewerInterviewsPage() {
   const [bookings, setBookings] = useState([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
+  const [filter, setFilter] = useState("all");
 
   const [bookingToCancel, setBookingToCancel] = useState(null);
   const [cancelling, setCancelling] = useState(false);
@@ -85,6 +86,45 @@ export function InterviewerInterviewsPage() {
 
   const nowMs = useMemo(() => Date.now(), [bookings]);
 
+  const { counts, filteredBookings } = useMemo(() => {
+    let upcoming = 0;
+    let past = 0;
+    let cancelled = 0;
+
+    for (const b of bookings) {
+      if (b.status === "cancelled") {
+        cancelled += 1;
+      } else if (Date.parse(b.startTime) > nowMs) {
+        upcoming += 1;
+      } else {
+        past += 1;
+      }
+    }
+
+    const filtered = bookings.filter((b) => {
+      if (filter === "upcoming") {
+        return b.status !== "cancelled" && Date.parse(b.startTime) > nowMs;
+      }
+      if (filter === "past") {
+        return b.status !== "cancelled" && Date.parse(b.startTime) <= nowMs;
+      }
+      if (filter === "cancelled") {
+        return b.status === "cancelled";
+      }
+      return true;
+    });
+
+    return {
+      counts: {
+        all: bookings.length,
+        upcoming,
+        past,
+        cancelled,
+      },
+      filteredBookings: filtered,
+    };
+  }, [bookings, filter, nowMs]);
+
   if (loading) {
     return <LoadingState message="Loading your interviews..." />;
   }
@@ -124,70 +164,112 @@ export function InterviewerInterviewsPage() {
         </div>
       ) : (
         <div className="card">
-          <div className="config-list">
-            {bookings.map((booking) => {
-              const isConfirmed = booking.status !== "cancelled";
-              const isFuture = Date.parse(booking.startTime) > nowMs;
+          <div className="filter-toolbar">
+            <h2 className="card-title" style={{ margin: 0 }}>
+              Scheduled sessions ({filteredBookings.length})
+            </h2>
+            <div
+              className="filter-pills"
+              role="group"
+              aria-label="Filter interviews"
+            >
+              {[
+                { id: "all", label: `All (${counts.all})` },
+                { id: "upcoming", label: `Upcoming (${counts.upcoming})` },
+                { id: "past", label: `Past (${counts.past})` },
+                { id: "cancelled", label: `Cancelled (${counts.cancelled})` },
+              ].map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  className={`filter-pill${filter === tab.id ? " active" : ""}`}
+                  aria-pressed={filter === tab.id}
+                  onClick={() => setFilter(tab.id)}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          </div>
 
-              return (
-                <div key={booking.id} className="config-row">
-                  <div>
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: "var(--space-2)",
-                        flexWrap: "wrap",
-                        marginBottom: "var(--space-1)",
-                      }}
-                    >
-                      <strong>
-                        {formatInterviewDateTime(
-                          booking.startTime,
-                          booking.endTime
+          {filteredBookings.length === 0 ? (
+            <EmptyState message="No interviews match the selected filter." />
+          ) : (
+            <div className="config-list">
+              {filteredBookings.map((booking) => {
+                const isConfirmed = booking.status !== "cancelled";
+                const isFuture = Date.parse(booking.startTime) > nowMs;
+
+                return (
+                  <div key={booking.id} className="assignment-row">
+                    <div>
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: "var(--space-2)",
+                          flexWrap: "wrap",
+                          marginBottom: "var(--space-1)",
+                        }}
+                      >
+                        <span className="schedule-time-pill">
+                          {formatInterviewDateTime(
+                            booking.startTime,
+                            booking.endTime
+                          )}
+                        </span>
+                        <span
+                          className={`status-badge ${
+                            isConfirmed
+                              ? "status-badge-active"
+                              : "status-badge-inactive"
+                          }`}
+                        >
+                          {isConfirmed ? "Confirmed" : "Cancelled"}
+                        </span>
+                        {isConfirmed && (
+                          <span className="meta-pill">
+                            {isFuture ? "Upcoming" : "Completed"}
+                          </span>
                         )}
-                      </strong>
-                      <span
-                        className={`status-badge ${
-                          isConfirmed
-                            ? "status-badge-active"
-                            : "status-badge-inactive"
-                        }`}
-                      >
-                        {isConfirmed ? "Confirmed" : "Cancelled"}
-                      </span>
+                        {booking.roomName && (
+                          <span className="meta-pill room-badge-assigned">
+                            {booking.roomName}
+                          </span>
+                        )}
+                      </div>
+                      <p className="event-meta">
+                        {booking.candidateName ||
+                          `Candidate #${booking.candidateId}`}
+                        {booking.roundId ? ` · ${booking.roundId}` : ""}
+                      </p>
                     </div>
-                    <p className="event-meta">
-                      {booking.candidateName || `Candidate #${booking.candidateId}`}
-                      {booking.roundId ? ` · ${booking.roundId}` : ""}
-                      {booking.roomName ? ` · ${booking.roomName}` : ""}
-                    </p>
-                  </div>
 
-                  {isConfirmed && (
-                    <div className="form-actions-row">
-                      <button
-                        type="button"
-                        className="btn btn-secondary"
-                        onClick={() => downloadBookingIcs(booking)}
-                      >
-                        Download .ics
-                      </button>
-                      {isFuture && (
+                    {isConfirmed && (
+                      <div className="form-actions-row">
                         <button
                           type="button"
                           className="btn btn-secondary"
-                          onClick={() => setBookingToCancel(booking)}
+                          onClick={() => downloadBookingIcs(booking)}
                         >
-                          Cancel
+                          Download .ics
                         </button>
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
+                        {isFuture && (
+                          <button
+                            type="button"
+                            className="btn btn-danger-outline"
+                            onClick={() => setBookingToCancel(booking)}
+                          >
+                            Cancel
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 

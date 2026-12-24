@@ -6,8 +6,10 @@ const {
   discardDraftSchedule,
   getLatestDraftForEvent,
   getScheduleByIdForCoordinator,
+  listAvailableRoomsForAssignment,
   listSchedulesForEvent,
   persistDraftSchedule,
+  updateDraftAssignmentRoom,
 } = require("../services/schedulePersistenceService");
 const { publishDraftSchedule } = require("../services/schedulePublishingService");
 
@@ -460,11 +462,123 @@ const publishSchedule = async (req, res) => {
   }
 };
 
+const getAssignmentAvailableRooms = async (req, res) => {
+  if (!isValidBigIntId(req.params.scheduleId)) {
+    return apiErrorResponse(
+      res,
+      400,
+      "INVALID_SCHEDULE_ID",
+      "Schedule id must be a positive integer."
+    );
+  }
+  if (!isValidBigIntId(req.params.assignmentId)) {
+    return apiErrorResponse(
+      res,
+      400,
+      "INVALID_ASSIGNMENT_ID",
+      "Assignment id must be a positive integer."
+    );
+  }
+  const coordinatorId = requestCoordinatorId(req);
+  if (coordinatorId === null) {
+    return apiErrorResponse(
+      res,
+      401,
+      "INVALID_TOKEN",
+      "The authenticated coordinator is invalid."
+    );
+  }
+  try {
+    const result = await listAvailableRoomsForAssignment(pool, {
+      scheduleId: String(req.params.scheduleId),
+      assignmentId: String(req.params.assignmentId),
+      coordinatorId,
+    });
+    return res.status(200).json(result);
+  } catch (error) {
+    return respondToScheduleError(res, error, "Available rooms lookup");
+  }
+};
+
+const updateAssignmentRoom = async (req, res) => {
+  if (!isValidBigIntId(req.params.scheduleId)) {
+    return apiErrorResponse(
+      res,
+      400,
+      "INVALID_SCHEDULE_ID",
+      "Schedule id must be a positive integer."
+    );
+  }
+  if (!isValidBigIntId(req.params.assignmentId)) {
+    return apiErrorResponse(
+      res,
+      400,
+      "INVALID_ASSIGNMENT_ID",
+      "Assignment id must be a positive integer."
+    );
+  }
+  const coordinatorId = requestCoordinatorId(req);
+  if (coordinatorId === null) {
+    return apiErrorResponse(
+      res,
+      401,
+      "INVALID_TOKEN",
+      "The authenticated coordinator is invalid."
+    );
+  }
+
+  const body = req.body;
+  if (
+    !body ||
+    typeof body !== "object" ||
+    Array.isArray(body) ||
+    Object.keys(body).length !== 1 ||
+    !Object.hasOwn(body, "roomId")
+  ) {
+    return apiErrorResponse(
+      res,
+      400,
+      "INVALID_REQUEST",
+      "Request body must contain only roomId."
+    );
+  }
+
+  let roomId = null;
+  if (body.roomId !== null) {
+    if (!isValidBigIntId(body.roomId)) {
+      return apiErrorResponse(
+        res,
+        400,
+        "INVALID_ROOM_ID",
+        "roomId must be null or a positive integer."
+      );
+    }
+    roomId = String(body.roomId);
+  }
+
+  try {
+    const assignment = await updateDraftAssignmentRoom(pool, {
+      scheduleId: String(req.params.scheduleId),
+      assignmentId: String(req.params.assignmentId),
+      coordinatorId,
+      roomId,
+    });
+    return res.status(200).json({
+      message: "Assignment room updated successfully.",
+      assignment,
+    });
+  } catch (error) {
+    return respondToScheduleError(res, error, "Assignment room update");
+  }
+};
+
 module.exports = {
   discardSchedule,
   generateSchedule,
+  getAssignmentAvailableRooms,
   getLatestDraftSchedule,
   getScheduleById,
   listEventSchedules,
   publishSchedule,
+  updateAssignmentRoom,
 };
