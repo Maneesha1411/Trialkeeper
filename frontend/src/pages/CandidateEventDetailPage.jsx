@@ -93,6 +93,39 @@ function isTakenConflictMessage(message) {
   );
 }
 
+function splitAndDeduplicateWindows(windows, durationMinutes) {
+  const durationMs = Number(durationMinutes) * 60 * 1000;
+  if (!Number.isFinite(durationMs) || durationMs <= 0) return [];
+
+  const nowMs = Date.now();
+  const byTimeKey = new Map();
+
+  for (const win of windows) {
+    let cursor = Date.parse(win.startTime);
+    const winEnd = Date.parse(win.endTime);
+    if (Number.isNaN(cursor) || Number.isNaN(winEnd)) continue;
+
+    while (cursor + durationMs <= winEnd) {
+      if (cursor > nowMs) {
+        const endCursor = cursor + durationMs;
+        const timeKey = `${cursor}-${endCursor}`;
+        if (!byTimeKey.has(timeKey)) {
+          byTimeKey.set(timeKey, {
+            availabilityId: String(win.availabilityId),
+            startTime: new Date(cursor).toISOString(),
+            endTime: new Date(endCursor).toISOString(),
+          });
+        }
+      }
+      cursor += durationMs;
+    }
+  }
+
+  return [...byTimeKey.values()].sort(
+    (a, b) => Date.parse(a.startTime) - Date.parse(b.startTime)
+  );
+}
+
 function getHoldStorageKey(userId, eventId) {
   return `trialkeeper_hold_${userId}_${eventId}`;
 }
@@ -102,7 +135,11 @@ function readStoredHold(key) {
     const raw = sessionStorage.getItem(key);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
-    if (!parsed?.expiresAt || Date.parse(parsed.expiresAt) <= Date.now()) {
+    if (
+      !parsed?.holdId ||
+      !parsed?.expiresAt ||
+      Date.parse(parsed.expiresAt) <= Date.now()
+    ) {
       sessionStorage.removeItem(key);
       return null;
     }
@@ -130,7 +167,12 @@ export default function CandidateEventDetailPage() {
   const [loadError, setLoadError] = useState("");
 
   // Booking section state (independent from AvailabilityCalendar)
-  const [slots, setSlots] = useState([]);
+  const [rounds, setRounds] = useState([]);
+  const [roundsLoading, setRoundsLoading] = useState(false);
+  const [roundsError, setRoundsError] = useState("");
+  const [selectedRoundId, setSelectedRoundId] = useState("");
+
+  const [windows, setWindows] = useState([]);
   const [myBookings, setMyBookings] = useState([]);
   const [slotsLoading, setSlotsLoading] = useState(false);
   const [slotsError, setSlotsError] = useState("");
@@ -139,7 +181,8 @@ export default function CandidateEventDetailPage() {
     holdStorageKey ? readStoredHold(holdStorageKey) : null
   );
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const [holdingSlotId, setHoldingSlotId] = useState(null);
+  const [holdingSlotKey, setHoldingSlotKey] = useState(null);
+  const [releasingHold, setReleasingHold] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [bookingError, setBookingError] = useState("");
   const [bookingSuccess, setBookingSuccess] = useState("");
@@ -177,37 +220,6 @@ export default function CandidateEventDetailPage() {
     loadEvent();
   }, [loadEvent]);
 
-  const loadBookingData = useCallback(
-    async ({ silent = false } = {}) => {
-      if (!silent) {
-        setSlotsLoading(true);
-      }
-      setSlotsError("");
-      try {
-        const [slotsRes, bookingsRes] = await Promise.all([
-          api.getEventSlots(eventId),
-          api.getMyBookings().catch((err) => {
-            if (err.status === 404) throw err;
-            return { bookings: [] };
-          }),
-        ]);
-        if (!isMountedRef.current) return;
-        setSlots(slotsRes.slots);
-        setMyBookings(bookingsRes.bookings);
-      } catch (err) {
-        if (!isMountedRef.current) return;
-        if (!silent) {
-          setSlotsError(err.message || "Could not load available slots.");
-        }
-      } finally {
-        if (!silent && isMountedRef.current) {
-          setSlotsLoading(false);
-        }
-      }
-    },
-    [eventId]
-  );
-
   const { initialDate, isEventEnded, timezoneNote } = useMemo(() => {
     if (!event) {
       return { initialDate: undefined, isEventEnded: false, timezoneNote: "" };
@@ -237,11 +249,101 @@ export default function CandidateEventDetailPage() {
     };
   }, [event]);
 
+  const loadRoundsAndBookings = useCallback(async () => {
+    setRoundsLoading(true);
+    setRoundsError("");
+    try {
+      const [roundsRes, bookingsRes] = await Promise.all([
+        api.getRounds(eventId),
+        api.getMyBookings("confirmed").catch((err) => {
+          if (err.status === 404) return { bookings: [] };
+          return { bookings: [] };
+        }),
+      ]);
+      if (!isMountedRef.current) return;
+      const sorted = [...roundsRes.rounds].sort((a, b) => a.order - b.order);
+      setRounds(sorted);
+      setMyBookings(bookingsRes.bookings);
+      if (sorted.length > 0) {
+        setSelectedRoundId((prev) =>
+          sorted.some((r) => r.roundId === prev) ? prev : sorted[0].roundId
+        );
+      }
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      if (err.status === 403 || err.status === 404) {
+        setRoundsError("Booking isn't available yet.");
+      } else {
+        setRoundsError(err.message || "Could not load interview rounds.");
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setRoundsLoading(false);
+      }
+    }
+  }, [eventId]);
+
   useEffect(() => {
     if (event && !isEventEnded) {
+      loadRoundsAndBookings();
+    }
+  }, [event, isEventEnded, loadRoundsAndBookings]);
+
+  const selectedRound = useMemo(
+    () => rounds.find((r) => r.roundId === selectedRoundId) || null,
+    [rounds, selectedRoundId]
+  );
+
+  const isRoundAlreadyBooked = useMemo(() => {
+    if (!selectedRound) return false;
+    return myBookings.some(
+      (b) =>
+        b.status === "confirmed" &&
+        String(b.eventId) === String(eventId) &&
+        b.roundId === selectedRound.roundId
+    );
+  }, [myBookings, eventId, selectedRound]);
+
+  const loadBookingData = useCallback(
+    async ({ silent = false } = {}) => {
+      if (!selectedRoundId) return;
+      if (!silent) {
+        setSlotsLoading(true);
+      }
+      setSlotsError("");
+      try {
+        const [slotsRes, bookingsRes] = await Promise.all([
+          api.getEventSlots(eventId, selectedRoundId),
+          api.getMyBookings("confirmed").catch(() => ({ bookings: [] })),
+        ]);
+        if (!isMountedRef.current) return;
+        setWindows(slotsRes.slots);
+        setMyBookings(bookingsRes.bookings);
+      } catch (err) {
+        if (!isMountedRef.current) return;
+        if (!silent) {
+          setSlotsError(err.message || "Could not load available slots.");
+        }
+      } finally {
+        if (!silent && isMountedRef.current) {
+          setSlotsLoading(false);
+        }
+      }
+    },
+    [eventId, selectedRoundId]
+  );
+
+  useEffect(() => {
+    if (event && !isEventEnded && selectedRoundId && !isRoundAlreadyBooked) {
       loadBookingData();
     }
-  }, [event, isEventEnded, loadBookingData]);
+  }, [
+    event,
+    isEventEnded,
+    selectedRoundId,
+    isRoundAlreadyBooked,
+    loadBookingData,
+  ]);
 
   const clearStoredHold = useCallback(() => {
     setActiveHold(null);
@@ -287,14 +389,16 @@ export default function CandidateEventDetailPage() {
     [eventId]
   );
 
+  const discreteSlots = useMemo(() => {
+    if (!selectedRound || windows.length === 0) return [];
+    return splitAndDeduplicateWindows(windows, selectedRound.durationMinutes);
+  }, [windows, selectedRound]);
+
   const groupedBookableSlots = useMemo(() => {
-    if (!slots.length || !event) return [];
-    const sorted = [...slots].sort(
-      (a, b) => Date.parse(a.startTime) - Date.parse(b.startTime)
-    );
+    if (!discreteSlots.length || !event) return [];
     const groups = [];
     const byKey = new Map();
-    for (const slot of sorted) {
+    for (const slot of discreteSlots) {
       const key = getEventDayKey(slot.startTime, event.timeZone);
       let group = byKey.get(key);
       if (!group) {
@@ -309,22 +413,35 @@ export default function CandidateEventDetailPage() {
       group.items.push(slot);
     }
     return groups;
-  }, [slots, event]);
+  }, [discreteSlots, event]);
 
   async function handleHoldSlot(slot) {
-    if (holdingSlotId || confirming || activeHold) return;
+    if (holdingSlotKey || confirming || releasingHold || activeHold || !selectedRound) {
+      return;
+    }
+    const slotKey = `${slot.availabilityId}-${slot.startTime}`;
     setBookingError("");
     setBookingSuccess("");
-    setHoldingSlotId(slot.availabilityId);
+    setHoldingSlotKey(slotKey);
 
     try {
-      const data = await api.createBookingHold(String(slot.availabilityId));
-      if (!isMountedRef.current) return;
-      const holdObj = {
-        availabilityId: String(data.hold.availabilityId),
-        expiresAt: data.hold.expiresAt,
+      const data = await api.createBookingHold({
+        availabilityId: String(slot.availabilityId),
         startTime: slot.startTime,
         endTime: slot.endTime,
+        eventId: String(eventId),
+        roundId: selectedRound.roundId,
+      });
+      if (!isMountedRef.current) return;
+
+      const holdObj = {
+        holdId: data.hold.holdId,
+        availabilityId: String(data.hold.availabilityId),
+        startTime: data.hold.startTime || slot.startTime,
+        endTime: data.hold.endTime || slot.endTime,
+        eventId: String(eventId),
+        roundId: selectedRound.roundId,
+        expiresAt: data.hold.expiresAt,
       };
       setActiveHold(holdObj);
       setNowMs(Date.now());
@@ -350,13 +467,41 @@ export default function CandidateEventDetailPage() {
       }
     } finally {
       if (isMountedRef.current) {
-        setHoldingSlotId(null);
+        setHoldingSlotKey(null);
+      }
+    }
+  }
+
+  async function handleReleaseHold() {
+    if (!activeHold?.holdId || releasingHold || confirming) return;
+    setBookingError("");
+    setBookingSuccess("");
+    setReleasingHold(true);
+
+    try {
+      await api.releaseBookingHold(activeHold.holdId);
+      if (!isMountedRef.current) return;
+      clearStoredHold();
+      setBookingSuccess("Hold released.");
+      await loadBookingData({ silent: true });
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      if (err.status === 404) {
+        clearStoredHold();
+        setBookingError("Your hold expired");
+        await loadBookingData({ silent: true });
+      } else {
+        setBookingError(err.message || "Could not release hold.");
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setReleasingHold(false);
       }
     }
   }
 
   async function handleConfirmHold() {
-    if (!activeHold || confirming) return;
+    if (!activeHold?.holdId || confirming || releasingHold) return;
     setBookingError("");
     setBookingSuccess("");
     setConfirming(true);
@@ -372,11 +517,14 @@ export default function CandidateEventDetailPage() {
 
     try {
       if (hadConfirmNetworkError) {
-        const bookingsRes = await api.getMyBookings();
+        const bookingsRes = await api.getMyBookings("confirmed");
         if (!isMountedRef.current) return;
         setMyBookings(bookingsRes.bookings);
         const alreadyConfirmed = bookingsRes.bookings.some(
-          (b) => String(b.availabilityId) === String(activeHold.availabilityId)
+          (b) =>
+            String(b.eventId) === String(eventId) &&
+            b.roundId === activeHold.roundId &&
+            b.status === "confirmed"
         );
         if (alreadyConfirmed) {
           clearStoredHold();
@@ -386,7 +534,7 @@ export default function CandidateEventDetailPage() {
         }
       }
 
-      const data = await api.confirmBooking(String(activeHold.availabilityId));
+      const data = await api.confirmBooking(String(activeHold.holdId));
       if (!isMountedRef.current) return;
       clearStoredHold();
       setBookingSuccess(
@@ -560,10 +708,14 @@ export default function CandidateEventDetailPage() {
               className="demo-box"
               style={{ marginTop: 0, marginBottom: "var(--space-4)" }}
             >
-              <div className="schedule-summary-bar" style={{ marginBottom: "var(--space-2)" }}>
+              <div
+                className="schedule-summary-bar"
+                style={{ marginBottom: "var(--space-2)" }}
+              >
                 <div>
                   <strong style={{ color: "var(--color-text)" }}>
-                    Held slot:{" "}
+                    Held slot
+                    {activeHold.roundId ? ` (${activeHold.roundId})` : ""}:{" "}
                     {activeHold.startTime && activeHold.endTime
                       ? formatSlotDateTimeInZone(
                           activeHold.startTime,
@@ -576,93 +728,158 @@ export default function CandidateEventDetailPage() {
                     Expires in {formatCountdown(remainingMs)}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={confirming}
-                  onClick={handleConfirmHold}
-                >
-                  {confirming
-                    ? "Confirming..."
-                    : hadConfirmNetworkError
-                      ? "Retry confirm"
-                      : "Confirm booking"}
-                </button>
+                <div className="form-actions-row">
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={confirming || releasingHold}
+                    onClick={handleConfirmHold}
+                  >
+                    {confirming
+                      ? "Confirming..."
+                      : hadConfirmNetworkError
+                        ? "Retry confirm"
+                        : "Confirm booking"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={confirming || releasingHold}
+                    onClick={handleReleaseHold}
+                  >
+                    {releasingHold ? "Releasing..." : "Release hold"}
+                  </button>
+                </div>
               </div>
               <p className="form-hint">
-                An unconfirmed hold is released automatically when the timer
-                expires.
+                Release the hold to choose a different time, or wait for it to
+                expire automatically.
               </p>
             </div>
           )}
 
-          {slotsLoading ? (
-            <LoadingState message="Loading available slots..." />
-          ) : slotsError ? (
-            <ErrorState message={slotsError} onRetry={() => loadBookingData()} />
-          ) : groupedBookableSlots.length === 0 ? (
-            <EmptyState message="No open interview slots are available right now." />
+          {roundsLoading ? (
+            <LoadingState message="Loading interview rounds..." />
+          ) : roundsError ? (
+            <ErrorState message={roundsError} onRetry={loadRoundsAndBookings} />
+          ) : rounds.length === 0 ? (
+            <EmptyState message="No interview rounds have been configured for this event yet." />
           ) : (
-            groupedBookableSlots.map((group) => (
-              <div key={group.key} className="schedule-day-group">
-                <h3 className="schedule-day-title">{group.heading}</h3>
-                <div className="config-list">
-                  {group.items.map((slot) => {
-                    const isThisHeld =
-                      activeHold &&
-                      String(activeHold.availabilityId) ===
-                        String(slot.availabilityId);
-                    const hasOtherHold = Boolean(activeHold) && !isThisHeld;
-                    const overlapsBooking = myBookings.some(
-                      (b) =>
-                        Date.parse(b.startTime) < Date.parse(slot.endTime) &&
-                        Date.parse(b.endTime) > Date.parse(slot.startTime)
-                    );
-                    const isDisabled =
-                      Boolean(holdingSlotId) ||
-                      confirming ||
-                      Boolean(activeHold) ||
-                      overlapsBooking;
-
-                    return (
-                      <div key={slot.availabilityId} className="config-row">
-                        <div>
-                          <strong>
-                            {formatTimeRangeInZone(
-                              slot.startTime,
-                              slot.endTime,
-                              event.timeZone
-                            )}
-                          </strong>
-                          {hasOtherHold && (
-                            <p className="event-meta">
-                              Confirm this slot or wait for the hold to expire.
-                            </p>
-                          )}
-                          {overlapsBooking && !hasOtherHold && (
-                            <p className="event-meta">
-                              You already have an interview at this time.
-                            </p>
-                          )}
-                        </div>
-                        <button
-                          type="button"
-                          className="btn btn-primary"
-                          disabled={isDisabled}
-                          onClick={() => handleHoldSlot(slot)}
-                        >
-                          {holdingSlotId === slot.availabilityId
-                            ? "Holding..."
-                            : isThisHeld
-                              ? "Held"
-                              : "Hold slot"}
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
+            <div>
+              <div
+                className="form-field"
+                style={{ maxWidth: "22rem", marginBottom: "var(--space-4)" }}
+              >
+                <label className="form-label" htmlFor="booking-round-select">
+                  Interview round
+                </label>
+                <select
+                  id="booking-round-select"
+                  className="form-select"
+                  value={selectedRoundId}
+                  onChange={(e) => {
+                    setSelectedRoundId(e.target.value);
+                    setBookingError("");
+                  }}
+                >
+                  {rounds.map((r) => (
+                    <option key={r.roundId} value={r.roundId}>
+                      #{r.order} &middot; {r.roundId} ({r.durationMinutes} min)
+                    </option>
+                  ))}
+                </select>
               </div>
-            ))
+
+              {isRoundAlreadyBooked ? (
+                <div className="empty-inline">
+                  <p style={{ marginTop: 0 }}>
+                    You already have a confirmed booking for{" "}
+                    <strong>{selectedRound?.roundId}</strong>.
+                  </p>
+                  <Link
+                    to="/candidate/interviews"
+                    className="btn btn-secondary"
+                  >
+                    View My interviews
+                  </Link>
+                </div>
+              ) : slotsLoading ? (
+                <LoadingState message="Loading available slots..." />
+              ) : slotsError ? (
+                <ErrorState
+                  message={slotsError}
+                  onRetry={() => loadBookingData()}
+                />
+              ) : groupedBookableSlots.length === 0 ? (
+                <EmptyState message="No open interview slots are available for this round right now." />
+              ) : (
+                groupedBookableSlots.map((group) => (
+                  <div key={group.key} className="schedule-day-group">
+                    <h3 className="schedule-day-title">{group.heading}</h3>
+                    <div className="config-list">
+                      {group.items.map((slot) => {
+                        const slotKey = `${slot.availabilityId}-${slot.startTime}`;
+                        const isThisHeld =
+                          activeHold &&
+                          String(activeHold.availabilityId) ===
+                            String(slot.availabilityId) &&
+                          activeHold.startTime === slot.startTime;
+                        const hasOtherHold = Boolean(activeHold) && !isThisHeld;
+                        const overlapsBooking = myBookings.some(
+                          (b) =>
+                            b.status === "confirmed" &&
+                            Date.parse(b.startTime) < Date.parse(slot.endTime) &&
+                            Date.parse(b.endTime) > Date.parse(slot.startTime)
+                        );
+                        const isDisabled =
+                          Boolean(holdingSlotKey) ||
+                          confirming ||
+                          releasingHold ||
+                          Boolean(activeHold) ||
+                          overlapsBooking;
+
+                        return (
+                          <div key={slotKey} className="config-row">
+                            <div>
+                              <strong>
+                                {formatTimeRangeInZone(
+                                  slot.startTime,
+                                  slot.endTime,
+                                  event.timeZone
+                                )}
+                              </strong>
+                              {hasOtherHold && (
+                                <p className="event-meta">
+                                  Confirm or release your current hold to book
+                                  this slot.
+                                </p>
+                              )}
+                              {overlapsBooking && !hasOtherHold && (
+                                <p className="event-meta">
+                                  You already have an interview at this time.
+                                </p>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              className="btn btn-primary"
+                              disabled={isDisabled}
+                              onClick={() => handleHoldSlot(slot)}
+                            >
+                              {holdingSlotKey === slotKey
+                                ? "Holding..."
+                                : isThisHeld
+                                  ? "Held"
+                                  : "Hold slot"}
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
           )}
         </div>
       )}

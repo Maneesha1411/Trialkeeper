@@ -1,4 +1,5 @@
 const pool = require("../config/db");
+const { createNotification } = require("../services/notificationService");
 
 const MAX_BIGINT = 9223372036854775807n;
 const MAX_INTEGER = 2147483647n;
@@ -167,10 +168,13 @@ const enrollCandidate = async (req, res) => {
   }
   const candidateId = String(req.body.candidateId);
 
+  let client;
+  let transactionStarted = false;
   try {
     if (!(await validateOwnedEvent(ids.eventId, ids.coordinatorId))) {
       return errorResponse(res, 404, "EVENT_NOT_FOUND", "Event not found.");
     }
+    const eventName = `Event #${ids.eventId}`;
 
     const candidateResult = await pool.query(
       "SELECT id, role FROM users WHERE id = $1",
@@ -188,13 +192,34 @@ const enrollCandidate = async (req, res) => {
       );
     }
 
-    const result = await pool.query(
+    client = typeof pool.connect === "function" ? await pool.connect() : pool;
+    const usingTransactionClient = client !== pool;
+    if (usingTransactionClient) {
+      await client.query("BEGIN");
+      transactionStarted = true;
+    }
+
+    const result = await client.query(
       `INSERT INTO event_candidates (event_id, candidate_id)
        VALUES ($1, $2)
        RETURNING event_id, candidate_id, enrolled_at`,
       [ids.eventId, candidateId]
     );
     const enrollment = result.rows[0];
+
+    await createNotification(client, {
+      userId: Number(candidateId),
+      type: "event_enrolled",
+      title: "Enrolled in event",
+      message: `You have been enrolled in ${eventName}.`,
+      eventId: ids.eventId,
+    });
+
+    if (usingTransactionClient) {
+      await client.query("COMMIT");
+      transactionStarted = false;
+    }
+
     return res.status(201).json({
       enrollment: {
         eventId: String(enrollment.event_id),
@@ -203,7 +228,18 @@ const enrollCandidate = async (req, res) => {
       },
     });
   } catch (error) {
+    if (transactionStarted && client && client !== pool) {
+      try {
+        await client.query("ROLLBACK");
+      } catch {
+        // Ignore rollback errors.
+      }
+    }
     return databaseError(res, error, "Candidate enrollment");
+  } finally {
+    if (client && client !== pool && typeof client.release === "function") {
+      client.release();
+    }
   }
 };
 

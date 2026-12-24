@@ -21,9 +21,11 @@ import { CoordinatorHomePage } from "./pages/CoordinatorHomePage";
 import { EventDetailPage } from "./pages/EventDetailPage";
 import { EventsPage } from "./pages/EventsPage";
 import { InterviewerHomePage } from "./pages/InterviewerHomePage";
+import { InterviewerInterviewsPage } from "./pages/InterviewerInterviewsPage";
 import { LoginPage } from "./pages/LoginPage";
 import { ProfilePage } from "./pages/ProfilePage";
 import { RegisterPage } from "./pages/RegisterPage";
+import { RoomsPage } from "./pages/RoomsPage";
 
 const AvailabilityPage = lazy(() => import("./pages/AvailabilityPage"));
 const CandidateEventDetailPage = lazy(
@@ -102,6 +104,7 @@ export function App() {
                   </Suspense>
                 }
               />
+              <Route path="interviews" element={<InterviewerInterviewsPage />} />
               <Route path="profile" element={<ProfilePage />} />
             </Route>
           </Route>
@@ -111,6 +114,7 @@ export function App() {
               <Route index element={<CoordinatorHomePage />} />
               <Route path="events" element={<EventsPage />} />
               <Route path="events/:id" element={<EventDetailPage />} />
+              <Route path="rooms" element={<RoomsPage />} />
               <Route path="profile" element={<ProfilePage />} />
             </Route>
           </Route>

@@ -5,6 +5,8 @@ import {
   createInitialEnrollments,
   createInitialEvents,
   createInitialEventSlots,
+  createInitialNotifications,
+  createInitialRooms,
   createInitialRounds,
   createInitialWorkingHours,
   DEMO_USERS,
@@ -17,6 +19,8 @@ const CANDIDATE_AVAILABILITY_STORAGE_KEY =
 const EVENT_SLOTS_STORAGE_KEY = "trialkeeper_mock_event_slots";
 const HOLDS_STORAGE_KEY = "trialkeeper_mock_holds";
 const BOOKINGS_STORAGE_KEY = "trialkeeper_mock_bookings";
+const ROOMS_STORAGE_KEY = "trialkeeper_mock_rooms";
+const NOTIFICATIONS_STORAGE_KEY = "trialkeeper_mock_notifications";
 const EVENTS_STORAGE_KEY = "trialkeeper_mock_events";
 const WORKING_HOURS_STORAGE_KEY = "trialkeeper_mock_working_hours";
 const ROUNDS_STORAGE_KEY = "trialkeeper_mock_rounds";
@@ -912,18 +916,44 @@ export async function handleMockRequest(path, options = {}) {
     }
 
     const roundMatch = /^\/api\/events\/([^/]+)\/rounds(?:\/([^/]+))?$/.exec(
-      path
+      pathname
     );
     if (roundMatch) {
+      const eventId = roundMatch[1];
+      const roundIdParam = roundMatch[2]
+        ? decodeURIComponent(roundMatch[2])
+        : null;
+
+      if (
+        !roundIdParam &&
+        method === "GET" &&
+        decoded.role === "candidate"
+      ) {
+        const isEnrolled = enrollments.some(
+          (en) => en.eventId === eventId && en.candidateId === decoded.userId
+        );
+        const targetEvent = events.find((e) => e.id === eventId && e.isActive);
+        if (!isEnrolled || !targetEvent) {
+          return eventError(404, "EVENT_NOT_FOUND", "Event not found.");
+        }
+        return jsonResponse(200, {
+          rounds: rounds
+            .filter((r) => r.eventId === eventId)
+            .sort((a, b) => a.order - b.order)
+            .map(({ roundId, order, durationMinutes, requiredSkills }) => ({
+              roundId,
+              order,
+              durationMinutes,
+              requiredSkills,
+            })),
+        });
+      }
+
       if (decoded.role !== "coordinator") {
         return jsonResponse(403, {
           message: "You do not have permission to access this resource.",
         });
       }
-      const eventId = roundMatch[1];
-      const roundIdParam = roundMatch[2]
-        ? decodeURIComponent(roundMatch[2])
-        : null;
       const owned = events.some(
         (e) => e.id === eventId && e.coordinatorId === decoded.userId
       );
@@ -1294,7 +1324,58 @@ export async function handleMockRequest(path, options = {}) {
       }
     }
 
-    const slotsMatch = /^\/api\/events\/([^/]+)\/slots$/.exec(path);
+    const eventBookingsMatch = /^\/api\/events\/([^/]+)\/bookings$/.exec(
+      pathname
+    );
+    if (eventBookingsMatch && method === "GET") {
+      if (decoded.role !== "coordinator") {
+        return jsonResponse(403, {
+          message: "You do not have permission to access this resource.",
+        });
+      }
+      const eventId = eventBookingsMatch[1];
+      const owned = events.some(
+        (e) => e.id === eventId && e.coordinatorId === decoded.userId
+      );
+      if (!owned) {
+        return eventError(404, "EVENT_NOT_FOUND", "Event not found.");
+      }
+      const statusFilter = searchParams.get("status") || "confirmed";
+      const bookings = loadCollection(
+        BOOKINGS_STORAGE_KEY,
+        createInitialBookings
+      );
+      const list = bookings
+        .filter(
+          (b) =>
+            b.eventId === eventId &&
+            (statusFilter === "all" || b.status === statusFilter)
+        )
+        .sort((a, b) => Date.parse(a.startTime) - Date.parse(b.startTime))
+        .map((b) => {
+          const cand = users.find((u) => u.id === b.candidateId);
+          const inter = users.find((u) => u.id === b.interviewerId);
+          return {
+            id: b.id,
+            availabilityId: b.availabilityId,
+            candidateId: b.candidateId,
+            candidateName: cand?.name || `Candidate #${b.candidateId}`,
+            candidateEmail: cand?.email || "",
+            interviewerId: b.interviewerId,
+            interviewerName: inter?.name || `Interviewer #${b.interviewerId}`,
+            interviewerEmail: inter?.email || "",
+            roundId: b.roundId ?? null,
+            roomName: b.roomName ?? null,
+            startTime: b.startTime,
+            endTime: b.endTime,
+            status: b.status || "confirmed",
+            cancelledAt: b.cancelledAt ?? null,
+          };
+        });
+      return jsonResponse(200, { bookings: list });
+    }
+
+    const slotsMatch = /^\/api\/events\/([^/]+)\/slots$/.exec(pathname);
     if (slotsMatch && method === "GET") {
       if (decoded.role !== "candidate") {
         return jsonResponse(403, {
@@ -1310,6 +1391,18 @@ export async function handleMockRequest(path, options = {}) {
         return eventError(404, "EVENT_NOT_FOUND", "Event not found.");
       }
 
+      const roundIdParam = searchParams.get("roundId");
+      let minDurationMs = 0;
+      if (roundIdParam) {
+        const round = rounds.find(
+          (r) => r.eventId === eventId && r.roundId === roundIdParam
+        );
+        if (!round) {
+          return eventError(404, "ROUND_NOT_FOUND", "Interview round not found.");
+        }
+        minDurationMs = round.durationMinutes * 60 * 1000;
+      }
+
       const allSlots = loadCollection(
         EVENT_SLOTS_STORAGE_KEY,
         createInitialEventSlots
@@ -1318,21 +1411,46 @@ export async function handleMockRequest(path, options = {}) {
         BOOKINGS_STORAGE_KEY,
         createInitialBookings
       );
-      const bookedIds = new Set(bookings.map((b) => String(b.availabilityId)));
+      const confirmedBookings = bookings.filter((b) => b.status === "confirmed");
 
-      const freeSlots = allSlots
-        .filter((s) => s.eventId === eventId && !bookedIds.has(s.availabilityId))
-        .map(({ availabilityId, startTime, endTime }) => ({
-          availabilityId,
-          startTime,
-          endTime,
-        }));
+      const freeWindows = [];
+      for (const s of allSlots) {
+        if (s.eventId !== eventId) continue;
+        let intervals = [
+          { start: Date.parse(s.startTime), end: Date.parse(s.endTime) },
+        ];
+        const blocking = confirmedBookings.filter(
+          (b) =>
+            b.interviewerId === s.interviewerId ||
+            b.candidateId === decoded.userId
+        );
+        for (const b of blocking) {
+          const bStart = Date.parse(b.startTime);
+          const bEnd = Date.parse(b.endTime);
+          intervals = intervals.flatMap((iv) => {
+            if (bEnd <= iv.start || bStart >= iv.end) return [iv];
+            const out = [];
+            if (bStart > iv.start) out.push({ start: iv.start, end: bStart });
+            if (bEnd < iv.end) out.push({ start: bEnd, end: iv.end });
+            return out;
+          });
+        }
+        for (const iv of intervals) {
+          if (iv.end - iv.start >= minDurationMs && iv.end > iv.start) {
+            freeWindows.push({
+              availabilityId: s.availabilityId,
+              startTime: new Date(iv.start).toISOString(),
+              endTime: new Date(iv.end).toISOString(),
+            });
+          }
+        }
+      }
 
-      return jsonResponse(200, { slots: freeSlots });
+      return jsonResponse(200, { slots: freeWindows });
     }
   }
 
-  if (path.startsWith("/api/bookings")) {
+  if (pathname.startsWith("/api/bookings")) {
     const authHeader = headers.Authorization || headers.authorization;
     if (!authHeader || !authHeader.startsWith("Bearer ")) {
       return jsonResponse(401, {
@@ -1347,12 +1465,6 @@ export async function handleMockRequest(path, options = {}) {
       });
     }
 
-    if (decoded.role !== "candidate") {
-      return jsonResponse(403, {
-        message: "You do not have permission to access this resource.",
-      });
-    }
-
     const allSlots = loadCollection(
       EVENT_SLOTS_STORAGE_KEY,
       createInitialEventSlots
@@ -1362,21 +1474,77 @@ export async function handleMockRequest(path, options = {}) {
       BOOKINGS_STORAGE_KEY,
       createInitialBookings
     );
+    const events = loadCollection(EVENTS_STORAGE_KEY, createInitialEvents);
 
-    if (path === "/api/bookings/me" && method === "GET") {
+    if (pathname === "/api/bookings/me" && method === "GET") {
+      if (decoded.role !== "candidate") {
+        return jsonResponse(403, {
+          message: "You do not have permission to access this resource.",
+        });
+      }
+      const statusFilter = searchParams.get("status") || "confirmed";
       const own = bookings
-        .filter((b) => b.candidateId === decoded.userId)
+        .filter(
+          (b) =>
+            b.candidateId === decoded.userId &&
+            (statusFilter === "all" || b.status === statusFilter)
+        )
         .sort((a, b) => Date.parse(a.startTime) - Date.parse(b.startTime))
-        .map(({ id, availabilityId, startTime, endTime }) => ({
-          id,
-          availabilityId,
-          startTime,
-          endTime,
+        .map((b) => ({
+          id: b.id,
+          availabilityId: b.availabilityId,
+          interviewerId: b.interviewerId,
+          startTime: b.startTime,
+          endTime: b.endTime,
+          eventId: b.eventId ?? null,
+          roundId: b.roundId ?? null,
+          roomName: b.roomName ?? null,
+          status: b.status || "confirmed",
+          cancelledAt: b.cancelledAt ?? null,
         }));
       return jsonResponse(200, { bookings: own });
     }
 
-    if (path === "/api/bookings/holds" && method === "POST") {
+    if (pathname === "/api/bookings/interviewer" && method === "GET") {
+      if (decoded.role !== "interviewer") {
+        return jsonResponse(403, {
+          message: "You do not have permission to access this resource.",
+        });
+      }
+      const statusFilter = searchParams.get("status") || "confirmed";
+      const list = bookings
+        .filter(
+          (b) =>
+            b.interviewerId === decoded.userId &&
+            (statusFilter === "all" || b.status === statusFilter)
+        )
+        .sort((a, b) => Date.parse(a.startTime) - Date.parse(b.startTime))
+        .map((b) => {
+          const cand = users.find((u) => u.id === b.candidateId);
+          return {
+            id: b.id,
+            availabilityId: b.availabilityId,
+            candidateId: b.candidateId,
+            candidateName: cand?.name || `Candidate #${b.candidateId}`,
+            candidateEmail: cand?.email || "",
+            startTime: b.startTime,
+            endTime: b.endTime,
+            eventId: b.eventId ?? null,
+            roundId: b.roundId ?? null,
+            roomName: b.roomName ?? null,
+            status: b.status || "confirmed",
+            cancelledAt: b.cancelledAt ?? null,
+          };
+        });
+      return jsonResponse(200, { bookings: list });
+    }
+
+    if (pathname === "/api/bookings/holds" && method === "POST") {
+      if (decoded.role !== "candidate") {
+        return jsonResponse(403, {
+          message: "You do not have permission to access this resource.",
+        });
+      }
       const availabilityId = body?.availabilityId;
       if (
         typeof availabilityId !== "string" ||
@@ -1394,108 +1562,124 @@ export async function handleMockRequest(path, options = {}) {
         });
       }
 
-      if (Date.parse(slot.startTime) <= Date.now()) {
+      const startTime = body.startTime || slot.startTime;
+      const endTime = body.endTime || slot.endTime;
+      const startMs = Date.parse(startTime);
+      const endMs = Date.parse(endTime);
+
+      if (startMs <= Date.now()) {
         return jsonResponse(409, {
           message: "Past availability slots cannot be held.",
         });
       }
 
-      if (bookings.some((b) => String(b.availabilityId) === availabilityId)) {
-        return jsonResponse(409, {
-          message: "This availability slot is already booked.",
-        });
-      }
-
       if (slot.takenByOther) {
         return jsonResponse(409, {
           message: "This availability slot is held by another candidate.",
+        });
+      }
+
+      const eventId = body.eventId ? String(body.eventId) : null;
+      const roundId = body.roundId || null;
+
+      if (
+        eventId &&
+        roundId &&
+        bookings.some(
+          (b) =>
+            b.status === "confirmed" &&
+            b.eventId === eventId &&
+            b.candidateId === decoded.userId &&
+            b.roundId === roundId
+        )
+      ) {
+        return jsonResponse(409, {
+          message: "You already have a confirmed booking for this event round.",
+        });
+      }
+
+      const overlappingBooking = bookings.find(
+        (b) =>
+          b.status === "confirmed" &&
+          (b.interviewerId === slot.interviewerId ||
+            b.candidateId === decoded.userId) &&
+          Date.parse(b.startTime) < endMs &&
+          Date.parse(b.endTime) > startMs
+      );
+      if (overlappingBooking) {
+        return jsonResponse(409, {
+          message:
+            overlappingBooking.candidateId === decoded.userId
+              ? "This time overlaps an existing booking of yours."
+              : "This availability slot is already booked.",
         });
       }
 
       const nowMs = Date.now();
       const activeHolds = holds.filter((h) => Date.parse(h.expiresAt) > nowMs);
-      const existing = activeHolds.find(
-        (h) => h.availabilityId === availabilityId
-      );
-
-      if (existing) {
-        if (existing.candidateId !== decoded.userId) {
-          return jsonResponse(409, {
-            message: "This availability slot is held by another candidate.",
-          });
-        }
-        saveCollection(HOLDS_STORAGE_KEY, activeHolds);
-        return jsonResponse(200, {
-          message: "Availability slot is already held by you.",
-          hold: {
-            availabilityId,
-            expiresAt: existing.expiresAt,
-          },
-        });
-      }
-
       const shortHold =
         sessionStorage.getItem("trialkeeper_mock_short_hold") === "true";
       const durationMs = shortHold ? 10 * 1000 : 5 * 60 * 1000;
       const createdAt = new Date(nowMs).toISOString();
       const expiresAt = new Date(nowMs + durationMs).toISOString();
+      const nextHoldId = String(
+        activeHolds.reduce((max, h) => Math.max(max, Number(h.id || 0)), 0) + 1
+      );
 
-      activeHolds.push({
+      const newHold = {
+        id: nextHoldId,
         availabilityId,
+        interviewerId: slot.interviewerId,
         candidateId: decoded.userId,
+        startTime,
+        endTime,
+        eventId,
+        roundId,
         expiresAt,
         createdAt,
-      });
+      };
+      activeHolds.push(newHold);
       saveCollection(HOLDS_STORAGE_KEY, activeHolds);
 
       return jsonResponse(201, {
         message: "Availability slot held for five minutes.",
-        hold: {
-          availability_id: availabilityId,
-          candidate_id: decoded.userId,
-          expires_at: expiresAt,
-          created_at: createdAt,
-        },
+        hold: newHold,
       });
     }
 
-    if (path === "/api/bookings/confirm" && method === "POST") {
-      const availabilityId = body?.availabilityId;
-      if (
-        typeof availabilityId !== "string" ||
-        !/^[1-9]\d*$/.test(availabilityId)
-      ) {
-        return jsonResponse(400, {
-          message: "Provide a valid availabilityId.",
+    const releaseMatch = /^\/api\/bookings\/holds\/([^/]+)$/.exec(pathname);
+    if (releaseMatch && method === "DELETE") {
+      if (decoded.role !== "candidate") {
+        return jsonResponse(403, {
+          message: "You do not have permission to access this resource.",
         });
       }
+      const holdId = releaseMatch[1];
+      const idx = holds.findIndex(
+        (h) =>
+          h.id === holdId &&
+          h.candidateId === decoded.userId &&
+          Date.parse(h.expiresAt) > Date.now()
+      );
+      if (idx === -1) {
+        return jsonResponse(404, { message: "Active hold not found." });
+      }
+      holds.splice(idx, 1);
+      saveCollection(HOLDS_STORAGE_KEY, holds);
+      return jsonResponse(200, {
+        message: "Hold released successfully.",
+        holdId,
+      });
+    }
 
-      const slot = allSlots.find((s) => s.availabilityId === availabilityId);
-      if (!slot) {
-        return jsonResponse(404, {
-          message: "Availability slot not found.",
+    if (pathname === "/api/bookings/confirm" && method === "POST") {
+      if (decoded.role !== "candidate") {
+        return jsonResponse(403, {
+          message: "You do not have permission to access this resource.",
         });
       }
-
-      if (Date.parse(slot.startTime) <= Date.now()) {
-        return jsonResponse(409, {
-          message: "Past availability slots cannot be booked.",
-        });
-      }
-
-      if (bookings.some((b) => String(b.availabilityId) === availabilityId)) {
-        return jsonResponse(409, {
-          message: "This availability slot is already booked.",
-        });
-      }
-
-      if (slot.takenByOther) {
-        return jsonResponse(409, {
-          message: "This availability slot is held by another candidate.",
-        });
-      }
-
-      const holdIdx = holds.findIndex((h) => h.availabilityId === availabilityId);
+      const holdId = body?.holdId ? String(body.holdId) : null;
+      const holdIdx = holds.findIndex((h) => h.id === holdId);
       if (holdIdx === -1) {
         return jsonResponse(409, {
           message: "No active hold exists for this availability slot.",
@@ -1523,10 +1707,15 @@ export async function handleMockRequest(path, options = {}) {
       const createdAt = new Date().toISOString();
       const newBooking = {
         id: nextId,
-        availabilityId,
+        availabilityId: hold.availabilityId,
         candidateId: decoded.userId,
-        startTime: slot.startTime,
-        endTime: slot.endTime,
+        interviewerId: hold.interviewerId,
+        eventId: hold.eventId,
+        roundId: hold.roundId,
+        startTime: hold.startTime,
+        endTime: hold.endTime,
+        status: "confirmed",
+        cancelledAt: null,
         createdAt,
       };
       bookings.push(newBooking);
@@ -1538,9 +1727,56 @@ export async function handleMockRequest(path, options = {}) {
         message: "Interview booking confirmed.",
         booking: {
           id: newBooking.id,
-          availability_id: availabilityId,
+          availability_id: newBooking.availabilityId,
           candidate_id: decoded.userId,
           created_at: createdAt,
+        },
+      });
+    }
+
+    const cancelMatch = /^\/api\/bookings\/([^/]+)$/.exec(pathname);
+    if (cancelMatch && method === "DELETE") {
+      const bookingId = cancelMatch[1];
+      const idx = bookings.findIndex((b) => b.id === bookingId);
+      if (idx === -1) {
+        return jsonResponse(404, { message: "Booking not found." });
+      }
+      const booking = bookings[idx];
+      const ev = events.find((e) => e.id === booking.eventId);
+      const isAuthorized =
+        (decoded.role === "candidate" &&
+          booking.candidateId === decoded.userId) ||
+        (decoded.role === "interviewer" &&
+          booking.interviewerId === decoded.userId) ||
+        (decoded.role === "coordinator" &&
+          ev &&
+          ev.coordinatorId === decoded.userId);
+      if (!isAuthorized) {
+        return jsonResponse(403, {
+          message: "You do not have permission to cancel this booking.",
+        });
+      }
+      if (booking.status === "cancelled") {
+        return jsonResponse(409, { message: "Booking is already cancelled." });
+      }
+      if (Date.parse(booking.startTime) <= Date.now()) {
+        return jsonResponse(409, {
+          message: "Past bookings cannot be cancelled.",
+        });
+      }
+      const cancelledAt = new Date().toISOString();
+      bookings[idx] = {
+        ...booking,
+        status: "cancelled",
+        cancelledAt,
+      };
+      saveCollection(BOOKINGS_STORAGE_KEY, bookings);
+      return jsonResponse(200, {
+        message: "Booking cancelled successfully.",
+        booking: {
+          id: booking.id,
+          status: "cancelled",
+          cancelledAt,
         },
       });
     }
@@ -1689,6 +1925,7 @@ export async function handleMockRequest(path, options = {}) {
           candidateId: String(en.candidateId),
           roundId: round.roundId,
           interviewerId: "2",
+          roomName: roundIdx % 2 === 0 ? "Room A - Cedar" : "Room B - Maple",
           startTime: startIso,
           endTime: endIso,
         });
@@ -1746,6 +1983,160 @@ export async function handleMockRequest(path, options = {}) {
       unscheduled: [],
       errors: [],
     });
+  }
+
+  if (pathname.startsWith("/api/rooms")) {
+    const authHeader = headers.Authorization || headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return jsonResponse(401, {
+        message: "Access denied. Please provide a valid token.",
+      });
+    }
+    const decoded = parseMockToken(authHeader);
+    if (!decoded) {
+      return jsonResponse(401, { message: "Invalid or expired token." });
+    }
+    if (decoded.role !== "coordinator") {
+      return jsonResponse(403, {
+        message: "You do not have permission to access this resource.",
+      });
+    }
+
+    const rooms = loadCollection(ROOMS_STORAGE_KEY, createInitialRooms);
+
+    if (pathname === "/api/rooms" && method === "GET") {
+      return jsonResponse(200, { rooms });
+    }
+
+    if (pathname === "/api/rooms" && method === "POST") {
+      const name = typeof body?.name === "string" ? body.name.trim() : "";
+      if (!name) {
+        return eventError(400, "INVALID_ROOM", "Room name is required.");
+      }
+      const location =
+        typeof body?.location === "string" ? body.location.trim() : "";
+      const capacity = Number.isInteger(body?.capacity) ? body.capacity : 1;
+      if (capacity < 1) {
+        return eventError(
+          400,
+          "INVALID_ROOM",
+          "capacity must be a positive integer."
+        );
+      }
+      const created = {
+        id: String(
+          rooms.reduce((max, r) => Math.max(max, Number(r.id)), 0) + 1
+        ),
+        name,
+        location,
+        capacity,
+      };
+      rooms.push(created);
+      saveCollection(ROOMS_STORAGE_KEY, rooms);
+      return jsonResponse(201, { room: created });
+    }
+
+    const roomMatch = /^\/api\/rooms\/([^/]+)$/.exec(pathname);
+    if (roomMatch) {
+      const roomId = decodeURIComponent(roomMatch[1]);
+      const idx = rooms.findIndex((r) => r.id === roomId);
+      if (idx === -1) {
+        return eventError(404, "ROOM_NOT_FOUND", "Room not found.");
+      }
+      if (method === "PATCH") {
+        const current = rooms[idx];
+        const nextName = Object.hasOwn(body || {}, "name")
+          ? String(body.name || "").trim()
+          : current.name;
+        if (!nextName) {
+          return eventError(400, "INVALID_ROOM", "Room name is required.");
+        }
+        const nextLocation = Object.hasOwn(body || {}, "location")
+          ? String(body.location || "").trim()
+          : current.location;
+        const nextCapacity = Object.hasOwn(body || {}, "capacity")
+          ? body.capacity
+          : current.capacity;
+        if (!Number.isInteger(nextCapacity) || nextCapacity < 1) {
+          return eventError(
+            400,
+            "INVALID_ROOM",
+            "capacity must be a positive integer."
+          );
+        }
+        const updated = {
+          ...current,
+          name: nextName,
+          location: nextLocation,
+          capacity: nextCapacity,
+        };
+        rooms[idx] = updated;
+        saveCollection(ROOMS_STORAGE_KEY, rooms);
+        return jsonResponse(200, { room: updated });
+      }
+      if (method === "DELETE") {
+        rooms.splice(idx, 1);
+        saveCollection(ROOMS_STORAGE_KEY, rooms);
+        return jsonResponse(200, { message: "Room deleted successfully." });
+      }
+    }
+  }
+
+  if (pathname.startsWith("/api/notifications")) {
+    const authHeader = headers.Authorization || headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return jsonResponse(401, {
+        message: "Access denied. Please provide a valid token.",
+      });
+    }
+    const decoded = parseMockToken(authHeader);
+    if (!decoded) {
+      return jsonResponse(401, { message: "Invalid or expired token." });
+    }
+
+    const notifications = loadCollection(
+      NOTIFICATIONS_STORAGE_KEY,
+      createInitialNotifications
+    );
+
+    if (pathname === "/api/notifications" && method === "GET") {
+      const own = notifications
+        .filter((n) => n.userId === decoded.userId)
+        .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+        .map(({ id, type, title, message, eventId, isRead, createdAt }) => ({
+          id,
+          type,
+          title,
+          message,
+          eventId,
+          isRead,
+          createdAt,
+        }));
+      const unreadCount = own.filter((n) => !n.isRead).length;
+      return jsonResponse(200, { unreadCount, notifications: own });
+    }
+
+    if (pathname === "/api/notifications/read-all" && method === "PATCH") {
+      const updated = notifications.map((n) =>
+        n.userId === decoded.userId ? { ...n, isRead: true } : n
+      );
+      saveCollection(NOTIFICATIONS_STORAGE_KEY, updated);
+      return jsonResponse(200, { message: "All notifications marked as read." });
+    }
+
+    const readMatch = /^\/api\/notifications\/([^/]+)\/read$/.exec(pathname);
+    if (readMatch && method === "PATCH") {
+      const notifId = decodeURIComponent(readMatch[1]);
+      const idx = notifications.findIndex(
+        (n) => n.id === notifId && n.userId === decoded.userId
+      );
+      if (idx === -1) {
+        return jsonResponse(404, { message: "Notification not found." });
+      }
+      notifications[idx] = { ...notifications[idx], isRead: true };
+      saveCollection(NOTIFICATIONS_STORAGE_KEY, notifications);
+      return jsonResponse(200, { message: "Notification marked as read." });
+    }
   }
 
   return jsonResponse(404, { message: "Endpoint not found." });

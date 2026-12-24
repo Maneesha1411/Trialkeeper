@@ -1,5 +1,5 @@
+from collections import defaultdict
 from datetime import datetime, time, timedelta, timezone
-from itertools import combinations
 import math
 from zoneinfo import ZoneInfo
 
@@ -17,6 +17,9 @@ from app.schemas.scheduling import (
 
 UTC = timezone.utc
 START_INCREMENT_MINUTES = 5
+# Kept below the backend's 30 second request timeout, so a very large event
+# returns the best schedule found so far instead of failing.
+DEFAULT_TIME_LIMIT_SECONDS = 15.0
 
 
 class InvalidLocalTimeError(ValueError):
@@ -188,6 +191,7 @@ def _assignment_candidates(request: SchedulingRequest):
                                 "round_id": round_item.round_id,
                                 "round_order": round_item.order,
                                 "interviewer_id": interviewer.interviewer_id,
+                                "room_id": None,
                                 "start": start,
                                 "end": end,
                             }
@@ -205,30 +209,215 @@ def _assignment_candidates(request: SchedulingRequest):
     return assignments
 
 
-def _has_conflict(
-    left: dict,
-    right: dict,
-    request: SchedulingRequest,
-) -> bool:
-    if left["candidate_id"] == right["candidate_id"]:
-        if left["round_order"] < right["round_order"]:
-            if left["end"] + timedelta(minutes=request.buffer_minutes.candidate) > right["start"]:
-                return True
-        elif right["round_order"] < left["round_order"]:
-            if right["end"] + timedelta(minutes=request.buffer_minutes.candidate) > left["start"]:
-                return True
-        else:
-            return True
+def _start_domain(minutes) -> cp_model.Domain:
+    return cp_model.Domain.FromValues(sorted(minutes))
 
-    if left["interviewer_id"] == right["interviewer_id"]:
-        interviewer_buffer = timedelta(minutes=request.buffer_minutes.interviewer)
-        if not (
-            left["end"] + interviewer_buffer <= right["start"]
-            or right["end"] + interviewer_buffer <= left["start"]
-        ):
-            return True
 
-    return False
+def _greedy_schedule(request: SchedulingRequest, assignments) -> dict:
+    """Place interviews one by one at the earliest free time.
+
+    This is quick but not optimal. CP-SAT uses it as a starting point, so an
+    overcrowded event still gets a good schedule within the time limit.
+    """
+    candidate_buffer = timedelta(minutes=request.buffer_minutes.candidate)
+    interviewer_buffer = timedelta(minutes=request.buffer_minutes.interviewer)
+    rooms = [
+        (room.room_id, _utc_intervals(room.busy_intervals))
+        for room in request.rooms
+    ]
+    interviewer_busy = defaultdict(list)
+    room_busy = defaultdict(list)
+    room_busy.update({room_id: list(busy) for room_id, busy in rooms})
+    candidate_ready = {}
+    placed = {}
+
+    by_round = sorted(
+        range(len(assignments)), key=lambda index: assignments[index][1].order
+    )
+    for index in by_round:
+        candidate_id, _, choices = assignments[index]
+        ready = candidate_ready.get(candidate_id)
+        for choice in sorted(choices, key=lambda item: item["start"]):
+            start, end = choice["start"], choice["end"]
+            if ready is not None and start < ready:
+                continue
+            busy = interviewer_busy[choice["interviewer_id"]]
+            if _intervals_overlap(
+                start - interviewer_buffer, end + interviewer_buffer, busy
+            ):
+                continue
+            room_id = next(
+                (
+                    room_id
+                    for room_id, _ in rooms
+                    if not _intervals_overlap(start, end, room_busy[room_id])
+                ),
+                None,
+            )
+            if rooms and room_id is None:
+                continue
+            busy.append((start, end))
+            if room_id is not None:
+                room_busy[room_id].append((start, end))
+            candidate_ready[candidate_id] = end + candidate_buffer
+            placed[index] = (choice, room_id)
+            break
+    return placed
+
+
+def _solve_model(request: SchedulingRequest, assignments, time_limit_seconds: float):
+    """Build and solve the CP-SAT model.
+
+    Every candidate-round pair gets one start time and, if it is scheduled, one
+    interviewer and one room. An optional interval represents the pair on each
+    interviewer and room it could use, and NoOverlap keeps them conflict-free.
+    """
+    model = cp_model.CpModel()
+    solver = cp_model.CpSolver()
+    solver.parameters.num_search_workers = 8
+    solver.parameters.random_seed = 0
+    solver.parameters.max_time_in_seconds = time_limit_seconds
+
+    all_starts = [
+        choice["start"] for _, _, choices in assignments for choice in choices
+    ]
+    if not all_starts:
+        return cp_model.OPTIMAL, []
+
+    origin = min(all_starts)
+
+    def to_minute(moment: datetime) -> int:
+        return int((moment - origin).total_seconds() // 60)
+
+    candidate_buffer = request.buffer_minutes.candidate
+    interviewer_buffer = request.buffer_minutes.interviewer
+    rooms = [
+        (room.room_id, _utc_intervals(room.busy_intervals))
+        for room in request.rooms
+    ]
+
+    greedy = _greedy_schedule(request, assignments)
+
+    interviewer_intervals = defaultdict(list)
+    room_intervals = defaultdict(list)
+    pairs_by_candidate = defaultdict(list)
+    pairs = []
+
+    for index, (candidate_id, round_item, choices) in enumerate(assignments):
+        if not choices:
+            continue
+
+        duration = round_item.duration_minutes
+        choice_at = {
+            (choice["interviewer_id"], to_minute(choice["start"])): choice
+            for choice in choices
+        }
+        minutes_by_interviewer = defaultdict(set)
+        start_times = {}
+        for (interviewer_id, minute), choice in choice_at.items():
+            minutes_by_interviewer[interviewer_id].add(minute)
+            start_times[minute] = (choice["start"], choice["end"])
+
+        scheduled = model.NewBoolVar("scheduled")
+        start = model.NewIntVarFromDomain(_start_domain(start_times), "start")
+
+        # Exactly one qualified interviewer, at a time they are available.
+        interviewer_options = {}
+        for interviewer_id, minutes in minutes_by_interviewer.items():
+            chosen = model.NewBoolVar("interviewer")
+            model.AddLinearExpressionInDomain(
+                start, _start_domain(minutes)
+            ).OnlyEnforceIf(chosen)
+            interviewer_intervals[interviewer_id].append(
+                model.NewOptionalFixedSizeIntervalVar(
+                    start, duration + interviewer_buffer, chosen, "interviewer_time"
+                )
+            )
+            interviewer_options[interviewer_id] = chosen
+        model.Add(sum(interviewer_options.values()) == scheduled)
+
+        # Exactly one room that is free at that time, if any rooms are configured.
+        room_options = {}
+        if rooms:
+            for room_id, busy in rooms:
+                minutes = [
+                    minute
+                    for minute, (begin, end) in start_times.items()
+                    if not _intervals_overlap(begin, end, busy)
+                ]
+                if not minutes:
+                    continue
+                chosen = model.NewBoolVar("room")
+                model.AddLinearExpressionInDomain(
+                    start, _start_domain(minutes)
+                ).OnlyEnforceIf(chosen)
+                room_intervals[room_id].append(
+                    model.NewOptionalFixedSizeIntervalVar(
+                        start, duration, chosen, "room_time"
+                    )
+                )
+                room_options[room_id] = chosen
+            model.Add(sum(room_options.values()) == scheduled)
+
+        # Rounds of one candidate stay in order, with the candidate buffer.
+        for earlier in pairs_by_candidate[candidate_id]:
+            both = [earlier["scheduled"], scheduled]
+            if earlier["order"] == round_item.order:
+                model.AddAtMostOne(both)
+            else:
+                model.Add(
+                    start >= earlier["start"] + earlier["duration"] + candidate_buffer
+                ).OnlyEnforceIf(both)
+
+        hint, hint_room_id = greedy.get(index, (None, None))
+        model.AddHint(scheduled, hint is not None)
+        model.AddHint(
+            start, to_minute(hint["start"]) if hint else min(start_times)
+        )
+        for interviewer_id, chosen in interviewer_options.items():
+            model.AddHint(
+                chosen, hint is not None and interviewer_id == hint["interviewer_id"]
+            )
+        for room_id, chosen in room_options.items():
+            model.AddHint(chosen, hint is not None and room_id == hint_room_id)
+
+        pair = {
+            "scheduled": scheduled,
+            "start": start,
+            "duration": duration,
+            "order": round_item.order,
+            "interviewers": interviewer_options,
+            "rooms": room_options,
+            "choice_at": choice_at,
+        }
+        pairs_by_candidate[candidate_id].append(pair)
+        pairs.append(pair)
+
+    for intervals in interviewer_intervals.values():
+        model.AddNoOverlap(intervals)
+    for intervals in room_intervals.values():
+        model.AddNoOverlap(intervals)
+
+    model.Maximize(sum(pair["scheduled"] for pair in pairs))
+    status = solver.Solve(model)
+    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        return status, []
+
+    selected = []
+    for pair in pairs:
+        if not solver.BooleanValue(pair["scheduled"]):
+            continue
+        interviewer_id = next(
+            key for key, chosen in pair["interviewers"].items()
+            if solver.BooleanValue(chosen)
+        )
+        room_id = next(
+            (key for key, chosen in pair["rooms"].items() if solver.BooleanValue(chosen)),
+            None,
+        )
+        choice = pair["choice_at"][(interviewer_id, solver.Value(pair["start"]))]
+        selected.append({**choice, "room_id": room_id})
+    return status, selected
 
 
 def _build_response(
@@ -244,6 +433,7 @@ def _build_response(
             candidate_id=choice["candidate_id"],
             round_id=choice["round_id"],
             interviewer_id=choice["interviewer_id"],
+            room_id=choice["room_id"],
             start_time=choice["start"],
             end_time=choice["end"],
         )
@@ -354,38 +544,16 @@ def generate_schedule(
             ],
         )
 
-    model = cp_model.CpModel()
-    choice_records: list[tuple[cp_model.IntVar, dict]] = []
-
-    for assignment_index, (candidate_id, round_item, choices) in enumerate(assignments):
-        variables = []
-        for choice_index, choice in enumerate(choices):
-            variable = model.NewBoolVar(
-                f"assign_{assignment_index}_{choice_index}"
-            )
-            variables.append(variable)
-            choice_records.append((variable, choice))
-
-        if variables:
-            model.AddAtMostOne(variables)
-
-    for (left_variable, left_choice), (right_variable, right_choice) in combinations(
-        choice_records,
-        2,
-    ):
-        if _has_conflict(left_choice, right_choice, request):
-            model.Add(left_variable + right_variable <= 1)
-
-    model.Maximize(sum(variable for variable, _ in choice_records))
-
-    solver = cp_model.CpSolver()
-    solver.parameters.num_search_workers = 1
-    solver.parameters.random_seed = 0
-    if time_limit_seconds is not None:
-        solver.parameters.max_time_in_seconds = float(time_limit_seconds)
-
     try:
-        status = solver.Solve(model)
+        status, selected = _solve_model(
+            request,
+            assignments,
+            float(
+                DEFAULT_TIME_LIMIT_SECONDS
+                if time_limit_seconds is None
+                else time_limit_seconds
+            ),
+        )
     except Exception:
         return SchedulingResponse(
             status=ScheduleStatus.ERROR,
@@ -414,9 +582,4 @@ def generate_schedule(
             ],
         )
 
-    selected = [
-        choice
-        for variable, choice in choice_records
-        if solver.BooleanValue(variable)
-    ]
     return _build_response(assignments, selected)

@@ -35,6 +35,9 @@ export function buildBookingIcs(booking) {
     `DESCRIPTION:${escapeIcsText(
       `Scheduled interview (Booking #${booking.id}, Slot #${booking.availabilityId})`
     )}`,
+    ...(booking.roomName
+      ? [`LOCATION:${escapeIcsText(booking.roomName)}`]
+      : []),
     "STATUS:CONFIRMED",
     "END:VEVENT",
     "END:VCALENDAR",

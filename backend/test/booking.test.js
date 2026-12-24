@@ -136,15 +136,45 @@ const createFakeClient = () => {
         };
       }
 
-      if (n.startsWith("SELECT e.id FROM events e JOIN event_candidates ec")) {
+      if (n.includes("FROM events e JOIN event_candidates ec")) {
         const key = `${params[0]}:${params[1]}`;
-        const ok = state.enrollments.has(key) && state.events.get(String(params[0]))?.isActive;
-        return { rows: ok ? [{ id: String(params[0]) }] : [] };
+        const ev = state.events.get(String(params[0]));
+        const ok = state.enrollments.has(key) && ev?.isActive;
+        return {
+          rows: ok
+            ? [
+                {
+                  id: String(params[0]),
+                  time_zone: ev.timeZone || "UTC",
+                  start_date: ev.startDate,
+                  end_date: ev.endDate,
+                },
+              ]
+            : [],
+        };
       }
 
-      if (n.startsWith("SELECT duration_minutes FROM event_rounds")) {
+      if (n.includes("FROM event_working_hours")) {
+        return { rows: state.workingHours.get(String(params[0])) || [] };
+      }
+
+      if (n.includes("FROM event_rounds")) {
         const round = state.rounds.get(`${params[0]}:${params[1]}`);
-        return { rows: round ? [{ duration_minutes: round.durationMinutes }] : [] };
+        return {
+          rows: round
+            ? [
+                {
+                  duration_minutes: round.durationMinutes,
+                  required_skills: round.requiredSkills || [],
+                },
+              ]
+            : [],
+        };
+      }
+
+      if (n.startsWith("SELECT skill_tags FROM users WHERE id = $1")) {
+        const skills = state.interviewerSkills.get(String(params[0])) || [];
+        return { rows: [{ skill_tags: skills }] };
       }
 
       if (n.startsWith("DELETE FROM availability_holds WHERE expires_at <= clock_timestamp()")) {
@@ -206,7 +236,10 @@ const createFakeClient = () => {
               rows.push(hold);
             }
           }
-        } else if (n.includes("expires_at > clock_timestamp() AND (interviewer_id = $1")) {
+        } else if (
+          n.includes("expires_at > clock_timestamp()") &&
+          n.includes("interviewer_id = $1")
+        ) {
           const [intId, candId, s, e] = params;
           for (const hold of state.holds.values()) {
             if (
@@ -249,8 +282,50 @@ const createFakeClient = () => {
         return { rows: active.map((h) => ({ availability_id: h.availabilityId })) };
       }
 
+      if (n.includes("FROM rooms") && n.includes("NOT EXISTS")) {
+        const [s, e] = params;
+        const rooms = [...state.rooms.values()].sort((a, b) => Number(a.id) - Number(b.id));
+        const free = rooms.find((room) => {
+          const busyBooking = [...state.bookings.values()].some(
+            (b) =>
+              b.status === "confirmed" &&
+              String(b.roomId) === String(room.id) &&
+              overlaps(b.startTime, b.endTime, s, e)
+          );
+          const busyHold = [...state.holds.values()].some(
+            (h) =>
+              Date.parse(h.expiresAt) > Date.now() &&
+              String(h.roomId) === String(room.id) &&
+              overlaps(h.startTime, h.endTime, s, e)
+          );
+          return !busyBooking && !busyHold;
+        });
+        return { rows: free ? [{ id: free.id, name: free.name }] : [] };
+      }
+
+      if (n.startsWith("SELECT id, name FROM rooms")) {
+        return {
+          rows: [...state.rooms.values()]
+            .sort((a, b) => Number(a.id) - Number(b.id))
+            .map((r) => ({ id: r.id, name: r.name })),
+        };
+      }
+
+      if (n.startsWith("SELECT name FROM rooms WHERE id = $1")) {
+        const room = state.rooms.get(String(params[0]));
+        return { rows: room ? [{ name: room.name }] : [] };
+      }
+
+      if (n.startsWith("INSERT INTO notifications")) {
+        const [userId, type, title, message, eventId] = params;
+        const notif = { userId, type, title, message, eventId };
+        state.notifications.push(notif);
+        undoActions.push(() => state.notifications.pop());
+        return { rows: [] };
+      }
+
       if (n.includes("INSERT INTO availability_holds")) {
-        const [availId, intId, candId, s, e, eventId, roundId] = params;
+        const [availId, intId, candId, s, e, eventId, roundId, roomId] = params;
         const id = String(state.nextHoldId++);
         const createdAt = new Date().toISOString();
         const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
@@ -263,6 +338,7 @@ const createFakeClient = () => {
           endTime: e,
           eventId: eventId ?? null,
           roundId: roundId ?? null,
+          roomId: roomId ?? null,
           createdAt,
           expiresAt,
         };
@@ -279,6 +355,7 @@ const createFakeClient = () => {
               end_time: hold.endTime,
               event_id: hold.eventId,
               round_id: hold.roundId,
+              room_id: hold.roomId,
               expires_at: hold.expiresAt,
               created_at: hold.createdAt,
             },
@@ -343,6 +420,7 @@ const createFakeClient = () => {
           endTime: hold.endTime,
           eventId: hold.eventId,
           roundId: hold.roundId,
+          roomId: hold.roomId ?? null,
           status: "confirmed",
           cancelledAt: null,
           cancelledBy: null,
@@ -361,6 +439,7 @@ const createFakeClient = () => {
               end_time: booking.endTime,
               event_id: booking.eventId,
               round_id: booking.roundId,
+              room_id: booking.roomId,
               status: booking.status,
               cancelled_at: booking.cancelledAt,
               created_at: booking.createdAt,
@@ -463,6 +542,8 @@ beforeEach(() => {
   state = {
     nextHoldId: 1,
     nextBookingId: 1,
+    rooms: new Map(),
+    notifications: [],
     slots: new Map([
       // 4-hour future window for interviewer 31
       ["1", { id: "1", interviewerId: 31, startTime: isoPlusHours(48), endTime: isoPlusHours(52) }],
@@ -474,10 +555,44 @@ beforeEach(() => {
       ["4", { id: "4", interviewerId: 31, startTime: isoPlusHours(-5), endTime: isoPlusHours(-3) }],
     ]),
     events: new Map([
-      ["10", { id: "10", coordinatorId: 4, isActive: true }],
+      [
+        "10",
+        {
+          id: "10",
+          coordinatorId: 4,
+          isActive: true,
+          timeZone: "UTC",
+          startDate: new Date(Date.now()).toISOString().slice(0, 10),
+          endDate: new Date(Date.now() + 5 * 24 * 60 * 60 * 1000)
+            .toISOString()
+            .slice(0, 10),
+        },
+      ],
+    ]),
+    workingHours: new Map([
+      [
+        "10",
+        [
+          "MONDAY",
+          "TUESDAY",
+          "WEDNESDAY",
+          "THURSDAY",
+          "FRIDAY",
+          "SATURDAY",
+          "SUNDAY",
+        ].map((day) => ({
+          day_of_week: day,
+          start_time: "00:00:00",
+          end_time: "23:59:59",
+        })),
+      ],
+    ]),
+    interviewerSkills: new Map([
+      ["31", ["javascript", "react"]],
+      ["32", ["javascript", "node"]],
     ]),
     rounds: new Map([
-      ["10:screen", { durationMinutes: 60 }],
+      ["10:screen", { durationMinutes: 60, requiredSkills: [] }],
     ]),
     enrollments: new Set(["10:21", "10:22"]),
     holds: new Map(),
@@ -498,7 +613,7 @@ beforeEach(() => {
       const ev = state.events.get(String(params[0]));
       return { rows: ev && String(ev.coordinatorId) === String(params[1]) ? [{ id: ev.id }] : [] };
     }
-    if (n.includes("FROM interview_bookings b WHERE b.candidate_id = $1")) {
+    if (n.includes("FROM interview_bookings b") && n.includes("WHERE b.candidate_id = $1")) {
       const rows = [...state.bookings.values()]
         .filter((b) => String(b.candidateId) === String(params[0]))
         .filter((b) => (params[1] ? b.status === params[1] : true))
@@ -1029,4 +1144,120 @@ test("M3: stale expired hold alongside active hold on same interval does not cau
     body: { availabilityId: "1", startTime: start, endTime: end },
   });
   assert.equal(cand2Confirm.status, 201);
+});
+
+test("POST /api/bookings/holds enforces event working hours and round required skills", async () => {
+  state.events.set("10", {
+    id: "10",
+    coordinatorId: 4,
+    isActive: true,
+    timeZone: "UTC",
+    startDate: "2027-02-01",
+    endDate: "2027-02-01",
+  });
+  state.workingHours.set("10", [
+    { day_of_week: "MONDAY", start_time: "09:00:00", end_time: "11:00:00" },
+  ]);
+  state.rounds.set("10:screen", {
+    durationMinutes: 60,
+    requiredSkills: ["React", "TypeScript"],
+  });
+  state.slots.set("1", {
+    id: "1",
+    interviewerId: 31,
+    startTime: "2027-02-01T08:00:00.000Z",
+    endTime: "2027-02-01T12:00:00.000Z",
+  });
+
+  // Outside working hours (08:00-09:00)
+  const outsideHours = await request("POST", "/api/bookings/holds", {
+    token: tokenFor(21, "candidate"),
+    body: {
+      availabilityId: "1",
+      startTime: "2027-02-01T08:00:00.000Z",
+      endTime: "2027-02-01T09:00:00.000Z",
+      eventId: "10",
+      roundId: "screen",
+    },
+  });
+  assert.equal(outsideHours.status, 400);
+  assert.match((await outsideHours.json()).message, /working hours/i);
+
+  // Inside working hours, but interviewer 31 lacks TypeScript
+  state.interviewerSkills.set("31", ["react"]);
+  const missingSkills = await request("POST", "/api/bookings/holds", {
+    token: tokenFor(21, "candidate"),
+    body: {
+      availabilityId: "1",
+      startTime: "2027-02-01T09:00:00.000Z",
+      endTime: "2027-02-01T10:00:00.000Z",
+      eventId: "10",
+      roundId: "screen",
+    },
+  });
+  assert.equal(missingSkills.status, 400);
+  assert.match((await missingSkills.json()).message, /required skills/i);
+
+  // Interviewer 31 has all required skills -> 201
+  state.interviewerSkills.set("31", ["TypeScript", "react"]);
+  const okHold = await request("POST", "/api/bookings/holds", {
+    token: tokenFor(21, "candidate"),
+    body: {
+      availabilityId: "1",
+      startTime: "2027-02-01T09:00:00.000Z",
+      endTime: "2027-02-01T10:00:00.000Z",
+      eventId: "10",
+      roundId: "screen",
+    },
+  });
+  assert.equal(okHold.status, 201);
+});
+
+test("room reservation on hold/confirm, 409 when all rooms busy, and notifications on confirm & cancel", async () => {
+  state.rooms.set("1", { id: "1", name: "Room Alpha" });
+  const start = isoPlusHours(48);
+  const end = isoPlusHours(49);
+
+  // Candidate 21 holds slot 1 -> gets Room Alpha
+  const hold1 = await request("POST", "/api/bookings/holds", {
+    token: tokenFor(21, "candidate"),
+    body: { availabilityId: "1", startTime: start, endTime: end },
+  });
+  assert.equal(hold1.status, 201);
+  const hold1Body = await hold1.json();
+  assert.equal(hold1Body.hold.roomId, "1");
+  assert.equal(hold1Body.hold.roomName, "Room Alpha");
+
+  // Candidate 22 tries to hold slot 2 at the same time -> only 1 room exists -> 409
+  const hold2 = await request("POST", "/api/bookings/holds", {
+    token: tokenFor(22, "candidate"),
+    body: { availabilityId: "2", startTime: start, endTime: end },
+  });
+  assert.equal(hold2.status, 409);
+  assert.equal((await hold2.json()).message, "No room is free at this time.");
+
+  // Candidate 21 confirms -> booking gets Room Alpha + notifications for candidate 21 and interviewer 31
+  const confirmed = await request("POST", "/api/bookings/confirm", {
+    token: tokenFor(21, "candidate"),
+    body: { holdId: hold1Body.hold.id },
+  });
+  assert.equal(confirmed.status, 201);
+  const confirmedBody = await confirmed.json();
+  assert.equal(confirmedBody.booking.roomId, "1");
+  assert.equal(confirmedBody.booking.roomName, "Room Alpha");
+
+  const confirmNotifUsers = state.notifications
+    .filter((n) => n.type === "booking_confirmed")
+    .map((n) => String(n.userId));
+  assert.deepEqual(confirmNotifUsers.sort(), ["21", "31"]);
+
+  // Candidate 21 cancels -> interviewer 31 gets booking_cancelled notification, candidate 21 does not
+  const cancelled = await request("DELETE", `/api/bookings/${confirmedBody.booking.id}`, {
+    token: tokenFor(21, "candidate"),
+  });
+  assert.equal(cancelled.status, 200);
+  const cancelNotifUsers = state.notifications
+    .filter((n) => n.type === "booking_cancelled")
+    .map((n) => String(n.userId));
+  assert.deepEqual(cancelNotifUsers, ["31"]);
 });

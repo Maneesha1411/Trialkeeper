@@ -40,7 +40,11 @@ router.delete(
   authorizeRoles("coordinator"),
   deleteWorkingHour
 );
-router.get("/:id/rounds", authorizeRoles("coordinator"), getRounds);
+router.get(
+  "/:id/rounds",
+  authorizeRoles("coordinator", "candidate"),
+  getRounds
+);
 router.post("/:id/rounds", authorizeRoles("coordinator"), createRound);
 router.patch("/:id/rounds/:roundId", authorizeRoles("coordinator"), updateRound);
 router.delete("/:id/rounds/:roundId", authorizeRoles("coordinator"), deleteRound);

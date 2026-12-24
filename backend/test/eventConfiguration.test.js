@@ -117,7 +117,6 @@ test("configuration routes require authentication and coordinator role", async (
     ["GET", "/api/events/12/working-hours"],
     ["POST", "/api/events/12/working-hours", { dayOfWeek: "MONDAY", startTime: "09:00", endTime: "10:00" }],
     ["DELETE", "/api/events/12/working-hours/7"],
-    ["GET", "/api/events/12/rounds"],
     ["POST", "/api/events/12/rounds", { roundId: "tech", order: 1, durationMinutes: 30 }],
     ["PATCH", "/api/events/12/rounds/tech", { order: 2 }],
     ["DELETE", "/api/events/12/rounds/tech"],
@@ -138,6 +137,45 @@ test("configuration routes require authentication and coordinator role", async (
     assert.equal(interviewer.status, 403, `interviewer ${method} ${route}`);
   }
   assert.equal(queries.length, 0);
+
+  const unauthRounds = await request("GET", "/api/events/12/rounds");
+  assert.equal(unauthRounds.status, 401);
+  const interviewerRounds = await request("GET", "/api/events/12/rounds", {
+    token: tokenFor(31, "interviewer"),
+  });
+  assert.equal(interviewerRounds.status, 403);
+});
+
+test("enrolled candidate can read rounds of an active event and others get 404", async () => {
+  const originalMock = pool.query;
+  let isEnrolled = true;
+  pool.query = async (sql, values = []) => {
+    const normalized = sql.replace(/\s+/g, " ").trim();
+    if (normalized.includes("FROM events e JOIN event_candidates ec")) {
+      return { rows: isEnrolled ? [{ id: values[0] }] : [] };
+    }
+    return originalMock(sql, values);
+  };
+
+  try {
+    const allowed = await request("GET", "/api/events/12/rounds", {
+      token: tokenFor(21, "candidate"),
+    });
+    assert.equal(allowed.status, 200);
+    const allowedBody = await allowed.json();
+    assert.equal(allowedBody.rounds.length, 1);
+    assert.equal(allowedBody.rounds[0].roundId, "technical");
+
+    isEnrolled = false;
+    const denied = await request("GET", "/api/events/12/rounds", {
+      token: tokenFor(21, "candidate"),
+    });
+    assert.equal(denied.status, 404);
+    const deniedBody = await denied.json();
+    assert.equal(deniedBody.error.code, "EVENT_NOT_FOUND");
+  } finally {
+    pool.query = originalMock;
+  }
 });
 
 test("working hours can be listed, created, and deleted with solver-compatible fields", async () => {

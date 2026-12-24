@@ -143,6 +143,9 @@ const validateSolverResponse = (response, request) => {
   const rounds = new Map(
     request.rounds.map((item) => [String(item.roundId), item])
   );
+  const roomsById = new Map(
+    (request.rooms || []).map((item) => [String(item.roomId), item])
+  );
   const assignments = new Map();
   const scheduledPairs = new Set();
 
@@ -150,9 +153,14 @@ const validateSolverResponse = (response, request) => {
     const candidateId = String(assignment.candidateId);
     const interviewerId = String(assignment.interviewerId);
     const roundId = String(assignment.roundId);
+    const roomId =
+      assignment.roomId !== undefined && assignment.roomId !== null
+        ? String(assignment.roomId)
+        : null;
     const candidate = candidates.get(candidateId);
     const interviewer = interviewers.get(interviewerId);
     const round = rounds.get(roundId);
+    const room = roomId !== null ? roomsById.get(roomId) : null;
     const start = toMillis(assignment.startTime);
     const end = toMillis(assignment.endTime);
     const pairKey = `${candidateId}:${roundId}`;
@@ -161,6 +169,8 @@ const validateSolverResponse = (response, request) => {
       !candidate ||
       !interviewer ||
       !round ||
+      (roomsById.size > 0 && (!room || (room.busyIntervals || []).some((b) => toMillis(b.startTime) < end && toMillis(b.endTime) > start))) ||
+      (roomsById.size === 0 && roomId !== null) ||
       !hasExplicitOffset(assignment.startTime) ||
       !hasExplicitOffset(assignment.endTime) ||
       start === null ||
@@ -188,6 +198,7 @@ const validateSolverResponse = (response, request) => {
       candidateId,
       interviewerId,
       roundId,
+      roomId,
       start,
       end,
       roundOrder: round.order,
@@ -231,6 +242,7 @@ const validateSolverResponse = (response, request) => {
 
   const byCandidate = new Map();
   const byInterviewer = new Map();
+  const byRoom = new Map();
   for (const assignment of assignments.values()) {
     byCandidate.set(assignment.candidateId, [
       ...(byCandidate.get(assignment.candidateId) || []),
@@ -240,6 +252,12 @@ const validateSolverResponse = (response, request) => {
       ...(byInterviewer.get(assignment.interviewerId) || []),
       assignment,
     ]);
+    if (assignment.roomId !== null) {
+      byRoom.set(assignment.roomId, [
+        ...(byRoom.get(assignment.roomId) || []),
+        assignment,
+      ]);
+    }
   }
 
   for (const [candidateId, candidateAssignments] of byCandidate) {
@@ -265,6 +283,15 @@ const validateSolverResponse = (response, request) => {
           request.bufferMinutes.interviewer * 60000
       ) {
         throw invalidResponse(`Solver returned conflicting interviews for interviewer ${interviewerId}.`);
+      }
+    }
+  }
+
+  for (const [roomId, roomAssignments] of byRoom) {
+    roomAssignments.sort((a, b) => a.start - b.start);
+    for (let index = 1; index < roomAssignments.length; index += 1) {
+      if (roomAssignments[index].start < roomAssignments[index - 1].end) {
+        throw invalidResponse(`Solver returned overlapping interviews for room ${roomId}.`);
       }
     }
   }

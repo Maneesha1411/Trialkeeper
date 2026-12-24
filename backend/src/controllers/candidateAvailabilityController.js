@@ -5,6 +5,9 @@ const {
   isValidTimestamp,
 } = require("../utils/validators");
 const {
+  getWorkingHourIntervals,
+  hasAllRequiredSkills,
+  intersectIntervals,
   subtractAvailabilityWindows,
   subtractIntervals,
   toMillis,
@@ -22,6 +25,8 @@ const loadEnrolledActiveEvent = async (eventId, candidateId) => {
   const result = await pool.query(
     `SELECT e.id,
             e.time_zone,
+            e.start_date::text AS start_date,
+            e.end_date::text AS end_date,
             (e.start_date::timestamp AT TIME ZONE e.time_zone) AS range_start,
             ((e.end_date + 1)::timestamp AT TIME ZONE e.time_zone) AS range_end
      FROM events e
@@ -115,6 +120,20 @@ const createOwnEventAvailability = async (req, res) => {
     const event = await loadEnrolledActiveEvent(ids.eventId, ids.candidateId);
     if (!event) {
       return errorResponse(res, 404, "EVENT_NOT_FOUND", "Event not found.");
+    }
+
+    const startMs = Date.parse(startTime);
+    const endMs = Date.parse(endTime);
+    const rangeStartMs = toMillis(event.range_start);
+    const rangeEndMs = toMillis(event.range_end);
+    if (
+      Number.isFinite(rangeStartMs) &&
+      Number.isFinite(rangeEndMs) &&
+      (startMs < rangeStartMs || endMs > rangeEndMs)
+    ) {
+      return res.status(400).json({
+        message: "Availability must be within the event dates.",
+      });
     }
 
     const result = await pool.query(
@@ -217,9 +236,10 @@ const getEventSlots = async (req, res) => {
     }
 
     let minDurationMinutes = 0;
+    let requiredSkills = [];
     if (roundId !== null) {
       const roundResult = await pool.query(
-        `SELECT duration_minutes
+        `SELECT duration_minutes, required_skills
          FROM event_rounds
          WHERE event_id = $1 AND round_id = $2`,
         [ids.eventId, roundId]
@@ -228,13 +248,29 @@ const getEventSlots = async (req, res) => {
         return errorResponse(res, 404, "ROUND_NOT_FOUND", "Interview round not found.");
       }
       minDurationMinutes = Number(roundResult.rows[0].duration_minutes);
+      requiredSkills = Array.isArray(roundResult.rows[0].required_skills)
+        ? roundResult.rows[0].required_skills
+        : [];
     }
 
-    const [windowsResult, blockedResult, candidateBookingsResult] = await Promise.all([
+    const [
+      workingHoursResult,
+      windowsResult,
+      blockedResult,
+      candidateBookingsResult,
+    ] = await Promise.all([
+      pool.query(
+        `SELECT day_of_week, start_time::text AS start_time, end_time::text AS end_time
+         FROM event_working_hours
+         WHERE event_id = $1`,
+        [ids.eventId]
+      ),
       pool.query(
         `SELECT a.id, a.interviewer_id, a.start_time, a.end_time,
+                u.skill_tags,
                 clock_timestamp() AS db_now
          FROM interviewer_availability a
+         JOIN users u ON u.id = a.interviewer_id
          WHERE a.start_time < $2
            AND a.end_time > GREATEST($1::timestamptz, clock_timestamp())
          ORDER BY a.start_time ASC, a.id ASC`,
@@ -266,7 +302,24 @@ const getEventSlots = async (req, res) => {
       ),
     ]);
 
-    if (windowsResult.rows.length === 0) {
+    const workingHourIntervals = getWorkingHourIntervals(
+      event.start_date,
+      event.end_date,
+      event.time_zone,
+      workingHoursResult.rows
+    );
+
+    if (windowsResult.rows.length === 0 || workingHourIntervals.length === 0) {
+      return res.status(200).json({ slots: [] });
+    }
+
+    const eligibleWindows = roundId !== null
+      ? windowsResult.rows.filter((row) =>
+          hasAllRequiredSkills(row.skill_tags || [], requiredSkills)
+        )
+      : windowsResult.rows;
+
+    if (eligibleWindows.length === 0) {
       return res.status(200).json({ slots: [] });
     }
 
@@ -292,7 +345,7 @@ const getEventSlots = async (req, res) => {
 
     const minDurationMs = minDurationMinutes * 60 * 1000;
     const rawSlots = subtractAvailabilityWindows(
-      windowsResult.rows.map((row) => ({
+      eligibleWindows.map((row) => ({
         availabilityId: String(row.id),
         interviewerId: String(row.interviewer_id),
         startTime: row.start_time,
@@ -306,17 +359,19 @@ const getEventSlots = async (req, res) => {
       }
     );
 
-    const slots = candidateBlocked.length === 0
-      ? rawSlots.filter((s) => toMillis(s.endTime) - toMillis(s.startTime) >= minDurationMs)
-      : rawSlots.flatMap((slot) =>
-          subtractIntervals([slot], candidateBlocked, 0)
-            .filter((part) => toMillis(part.endTime) - toMillis(part.startTime) >= minDurationMs)
-            .map((part) => ({
-              availabilityId: slot.availabilityId,
-              startTime: part.startTime,
-              endTime: part.endTime,
-            }))
-        );
+    const slots = rawSlots.flatMap((slot) => {
+      const inWorkingHours = intersectIntervals([slot], workingHourIntervals);
+      const afterCandidate = candidateBlocked.length === 0
+        ? inWorkingHours
+        : subtractIntervals(inWorkingHours, candidateBlocked, 0);
+      return afterCandidate
+        .filter((part) => toMillis(part.endTime) - toMillis(part.startTime) >= minDurationMs)
+        .map((part) => ({
+          availabilityId: slot.availabilityId,
+          startTime: part.startTime,
+          endTime: part.endTime,
+        }));
+    });
 
     return res.status(200).json({ slots });
   } catch (error) {

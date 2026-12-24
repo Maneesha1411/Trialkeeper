@@ -380,6 +380,52 @@ class SchedulingSolverTests(unittest.TestCase):
             "technical",
         )
 
+    def test_rooms_prevent_double_booking_and_respect_busy_intervals(self) -> None:
+        # Two candidates and two interviewers are available at 09:00-09:30,
+        # but only one room is free at 09:00-09:30 (room-2 is busy 09:00-09:30).
+        request_data = {
+            "eventId": "event-rooms",
+            "timeZone": "Asia/Kolkata",
+            "dateRange": {"startDate": EVENT_DATE, "endDate": EVENT_DATE},
+            "workingHours": [
+                {
+                    "dayOfWeek": "SUNDAY",
+                    "startTime": "09:00:00",
+                    "endTime": "10:00:00",
+                }
+            ],
+            "bufferMinutes": {"candidate": 0, "interviewer": 0},
+            "rounds": [round_input("technical", 1)],
+            "candidates": [
+                candidate_input("cand-1", [interval(9, 0, 9, 30)]),
+                candidate_input("cand-2", [interval(9, 0, 10, 0)]),
+            ],
+            "interviewers": [
+                interviewer_input("int-1", availability=[interval(9, 0, 10, 0)]),
+                interviewer_input("int-2", availability=[interval(9, 0, 10, 0)]),
+            ],
+            "rooms": [
+                {"roomId": "room-1", "busyIntervals": []},
+                {"roomId": "room-2", "busyIntervals": [interval(9, 0, 9, 30)]},
+            ],
+        }
+        response = generate_schedule(SchedulingRequest.model_validate(request_data))
+        self.assertEqual(response.status, ScheduleStatus.SUCCESS)
+        self.assertEqual(len(response.schedule), 2)
+        for item in response.schedule:
+            self.assertIn(item.room_id, {"room-1", "room-2"})
+
+        # Verify no two interviews overlap in the same room
+        for i in range(len(response.schedule)):
+            for j in range(i + 1, len(response.schedule)):
+                left = response.schedule[i]
+                right = response.schedule[j]
+                if left.room_id == right.room_id:
+                    self.assertTrue(
+                        left.end_time <= right.start_time
+                        or right.end_time <= left.start_time
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

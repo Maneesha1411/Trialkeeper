@@ -146,6 +146,14 @@ export function EventDetailPage() {
   const [candidateToRemove, setCandidateToRemove] = useState(null);
   const [removingCandidate, setRemovingCandidate] = useState(false);
 
+  // Event bookings tab
+  const [eventBookings, setEventBookings] = useState([]);
+  const [bookingsLoading, setBookingsLoading] = useState(false);
+  const [bookingsError, setBookingsError] = useState("");
+  const [eventBookingToCancel, setEventBookingToCancel] = useState(null);
+  const [cancellingEventBooking, setCancellingEventBooking] = useState(false);
+  const [copiedBookingLink, setCopiedBookingLink] = useState(false);
+
   // Schedule generation state (persists across tab switches)
   const isMountedRef = useRef(true);
   const [generatingSchedule, setGeneratingSchedule] = useState(false);
@@ -204,6 +212,29 @@ export function EventDetailPage() {
   useEffect(() => {
     loadAll();
   }, [loadAll]);
+
+  const loadEventBookings = useCallback(async () => {
+    setBookingsLoading(true);
+    setBookingsError("");
+    try {
+      const data = await api.getEventBookings(eventId, "all");
+      if (!isMountedRef.current) return;
+      setEventBookings(data.bookings);
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      setBookingsError(err.message || "Could not load event bookings.");
+    } finally {
+      if (isMountedRef.current) {
+        setBookingsLoading(false);
+      }
+    }
+  }, [eventId]);
+
+  useEffect(() => {
+    if (activeTab === "bookings") {
+      loadEventBookings();
+    }
+  }, [activeTab, loadEventBookings]);
 
   const sortedWorkingHours = useMemo(() => {
     return [...workingHours].sort((a, b) => {
@@ -693,6 +724,45 @@ export function EventDetailPage() {
     }
   }
 
+  async function handleCopyBookingLink() {
+    const url = `${window.location.origin}/candidate/events/${eventId}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedBookingLink(true);
+      setTimeout(() => setCopiedBookingLink(false), 2000);
+    } catch {
+      setCopiedBookingLink(false);
+    }
+  }
+
+  async function handleCancelEventBooking() {
+    if (!eventBookingToCancel) return;
+    setCancellingEventBooking(true);
+    setActionError("");
+    setActionSuccess("");
+    try {
+      await api.cancelBooking(eventBookingToCancel.id);
+      setEventBookings((prev) =>
+        prev.map((b) =>
+          b.id === eventBookingToCancel.id
+            ? {
+                ...b,
+                status: "cancelled",
+                cancelledAt: new Date().toISOString(),
+              }
+            : b
+        )
+      );
+      setEventBookingToCancel(null);
+      setActionSuccess("Booking cancelled successfully.");
+    } catch (err) {
+      setActionError(err.message || "Could not cancel booking.");
+      setEventBookingToCancel(null);
+    } finally {
+      setCancellingEventBooking(false);
+    }
+  }
+
   if (loading) {
     return <LoadingState message="Loading event..." />;
   }
@@ -728,20 +798,37 @@ export function EventDetailPage() {
           style={{
             display: "flex",
             alignItems: "center",
+            justifyContent: "space-between",
             gap: "var(--space-3)",
             flexWrap: "wrap",
           }}
         >
-          <h1 className="page-title" style={{ margin: 0 }}>
-            {event.name}
-          </h1>
-          <span
-            className={`status-badge ${
-              event.isActive ? "status-badge-active" : "status-badge-inactive"
-            }`}
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: "var(--space-3)",
+              flexWrap: "wrap",
+            }}
           >
-            {event.isActive ? "Active" : "Inactive"}
-          </span>
+            <h1 className="page-title" style={{ margin: 0 }}>
+              {event.name}
+            </h1>
+            <span
+              className={`status-badge ${
+                event.isActive ? "status-badge-active" : "status-badge-inactive"
+              }`}
+            >
+              {event.isActive ? "Active" : "Inactive"}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={handleCopyBookingLink}
+          >
+            {copiedBookingLink ? "Copied!" : "Copy booking link"}
+          </button>
         </div>
         <p className="page-description" style={{ marginTop: "var(--space-1)" }}>
           {event.startDate} to {event.endDate} &middot; {event.timeZone}
@@ -768,6 +855,7 @@ export function EventDetailPage() {
           },
           { key: "rounds", label: `Rounds (${rounds.length})` },
           { key: "candidates", label: `Candidates (${candidates.length})` },
+          { key: "bookings", label: "Bookings" },
           { key: "schedule", label: "Schedule" },
         ].map((tab) => (
           <button
@@ -1439,6 +1527,81 @@ export function EventDetailPage() {
         </div>
       )}
 
+      {activeTab === "bookings" && (
+        <div className="card">
+          <h2 className="card-title">Event bookings</h2>
+          <p className="event-meta" style={{ marginBottom: "var(--space-4)" }}>
+            Times are shown in {event.timeZone}.
+          </p>
+          {bookingsLoading ? (
+            <LoadingState message="Loading bookings..." />
+          ) : bookingsError ? (
+            <ErrorState message={bookingsError} onRetry={loadEventBookings} />
+          ) : eventBookings.length === 0 ? (
+            <EmptyState message="No bookings for this event yet." />
+          ) : (
+            <div className="config-list">
+              {eventBookings.map((booking) => {
+                const isConfirmed = booking.status !== "cancelled";
+                const isFuture = Date.parse(booking.startTime) > Date.now();
+                return (
+                  <div key={booking.id} className="config-row">
+                    <div>
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: "var(--space-2)",
+                          flexWrap: "wrap",
+                          marginBottom: "var(--space-1)",
+                        }}
+                      >
+                        <strong>
+                          {formatDayHeading(booking.startTime, event.timeZone)},{" "}
+                          {formatTimeRangeInZone(
+                            booking.startTime,
+                            booking.endTime,
+                            event.timeZone
+                          )}
+                        </strong>
+                        <span
+                          className={`status-badge ${
+                            isConfirmed
+                              ? "status-badge-active"
+                              : "status-badge-inactive"
+                          }`}
+                        >
+                          {isConfirmed ? "Confirmed" : "Cancelled"}
+                        </span>
+                      </div>
+                      <p className="event-meta">
+                        Candidate:{" "}
+                        {booking.candidateName ||
+                          `#${booking.candidateId}`}{" "}
+                        &middot; Interviewer:{" "}
+                        {booking.interviewerName ||
+                          `#${booking.interviewerId}`}
+                        {booking.roundId ? ` · ${booking.roundId}` : ""}
+                        {booking.roomName ? ` · Room: ${booking.roomName}` : ""}
+                      </p>
+                    </div>
+                    {isConfirmed && isFuture && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        onClick={() => setEventBookingToCancel(booking)}
+                      >
+                        Cancel
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
       {activeTab === "schedule" && (
         <div>
           <div className="card">
@@ -1606,6 +1769,7 @@ export function EventDetailPage() {
                               </strong>
                               <p className="event-meta">
                                 {candName} &middot; {item.roundId}
+                                {item.roomName ? ` · ${item.roomName}` : ""}
                               </p>
                             </div>
                             <span className="status-badge status-badge-inactive">
@@ -1704,6 +1868,23 @@ export function EventDetailPage() {
         busy={removingCandidate}
         onConfirm={handleRemoveCandidate}
         onCancel={() => setCandidateToRemove(null)}
+      />
+
+      <ConfirmModal
+        open={Boolean(eventBookingToCancel)}
+        title="Cancel interview booking?"
+        message={
+          eventBookingToCancel
+            ? `Cancel booking #${eventBookingToCancel.id} for ${
+                eventBookingToCancel.candidateName ||
+                `Candidate #${eventBookingToCancel.candidateId}`
+              }?`
+            : ""
+        }
+        confirmLabel={cancellingEventBooking ? "Cancelling..." : "Cancel booking"}
+        busy={cancellingEventBooking}
+        onConfirm={handleCancelEventBooking}
+        onCancel={() => setEventBookingToCancel(null)}
       />
     </div>
   );

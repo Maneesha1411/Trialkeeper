@@ -21,6 +21,9 @@ export function InterviewerHomePage() {
           <Link to="/interviewer/availability" className="btn btn-primary">
             Manage availability
           </Link>
+          <Link to="/interviewer/interviews" className="btn btn-secondary">
+            My interviews
+          </Link>
           <Link to="/interviewer/profile" className="btn btn-secondary">
             Edit profile
           </Link>

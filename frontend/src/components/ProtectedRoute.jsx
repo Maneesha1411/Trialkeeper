@@ -1,8 +1,9 @@
-import { Navigate, Outlet } from "react-router-dom";
+import { Navigate, Outlet, useLocation } from "react-router-dom";
 import { getHomePathForRole, useAuth } from "../context/AuthContext";
 import { SessionErrorScreen, SessionLoadingScreen } from "./StatusViews";
 
 export function ProtectedRoute({ allowedRoles }) {
+  const location = useLocation();
   const {
     isAuthenticated,
     isCheckingSession,
@@ -27,7 +28,7 @@ export function ProtectedRoute({ allowedRoles }) {
   }
 
   if (!isAuthenticated) {
-    return <Navigate to="/login" replace />;
+    return <Navigate to="/login" replace state={{ from: location }} />;
   }
 
   if (allowedRoles && !allowedRoles.includes(user.role)) {

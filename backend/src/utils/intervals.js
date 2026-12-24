@@ -156,8 +156,141 @@ const subtractAvailabilityWindows = (
   return result;
 };
 
+const WEEKDAY_NAMES = [
+  "SUNDAY",
+  "MONDAY",
+  "TUESDAY",
+  "WEDNESDAY",
+  "THURSDAY",
+  "FRIDAY",
+  "SATURDAY",
+];
+
+const normalizeSkill = (value) =>
+  String(value).trim().toLowerCase().replace(/ß/g, "ss").replace(/ς/g, "σ");
+
+const hasAllRequiredSkills = (interviewerSkills = [], requiredSkills = []) => {
+  if (!Array.isArray(requiredSkills) || requiredSkills.length === 0) {
+    return true;
+  }
+  const available = new Set(
+    (Array.isArray(interviewerSkills) ? interviewerSkills : []).map(normalizeSkill)
+  );
+  return requiredSkills.every((skill) => available.has(normalizeSkill(skill)));
+};
+
+const getTimeZoneOffsetMs = (utcMs, timeZone) => {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  }).formatToParts(new Date(utcMs));
+
+  const values = {};
+  for (const part of parts) {
+    if (part.type !== "literal") {
+      values[part.type] = Number(part.value);
+    }
+  }
+  const zonedAsUtc = Date.UTC(
+    values.year,
+    values.month - 1,
+    values.day,
+    values.hour,
+    values.minute,
+    values.second
+  );
+  const roundedUtc = Math.floor(utcMs / 1000) * 1000;
+  return zonedAsUtc - roundedUtc;
+};
+
+const zonedDateTimeToMs = (ymd, hms, timeZone) => {
+  const [year, month, day] = ymd.split("-").map(Number);
+  const [hour, minute, secondPart = "0"] = hms.split(":");
+  const second = Math.floor(Number(secondPart));
+  const approxUtc = Date.UTC(year, month - 1, day, Number(hour), Number(minute), second);
+  const offset1 = getTimeZoneOffsetMs(approxUtc, timeZone);
+  const firstGuess = approxUtc - offset1;
+  const offset2 = getTimeZoneOffsetMs(firstGuess, timeZone);
+  return approxUtc - offset2;
+};
+
+const getWorkingHourIntervals = (startDate, endDate, timeZone, workingHours = []) => {
+  if (!startDate || !endDate || !timeZone || !Array.isArray(workingHours) || workingHours.length === 0) {
+    return [];
+  }
+
+  const raw = [];
+  const cursor = new Date(`${startDate}T12:00:00.000Z`);
+  const endCursor = new Date(`${endDate}T12:00:00.000Z`);
+
+  while (cursor.getTime() <= endCursor.getTime()) {
+    const ymd = cursor.toISOString().slice(0, 10);
+    const weekday = WEEKDAY_NAMES[cursor.getUTCDay()];
+
+    for (const wh of workingHours) {
+      const day = String(wh.day_of_week ?? wh.dayOfWeek ?? "").toUpperCase();
+      if (day !== weekday) {
+        continue;
+      }
+      const startTime = wh.start_time ?? wh.startTime;
+      const endTime = wh.end_time ?? wh.endTime;
+      if (!startTime || !endTime) {
+        continue;
+      }
+      const startMs = zonedDateTimeToMs(ymd, startTime, timeZone);
+      const endMs = zonedDateTimeToMs(ymd, endTime, timeZone);
+      if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
+        raw.push({
+          startTime: new Date(startMs).toISOString(),
+          endTime: new Date(endMs).toISOString(),
+        });
+      }
+    }
+
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+
+  return mergeIntervals(raw);
+};
+
+const intersectIntervals = (intervals, allowedIntervals) => {
+  if (!Array.isArray(intervals) || !Array.isArray(allowedIntervals)) {
+    return [];
+  }
+  const result = [];
+  for (const iv of intervals) {
+    const aStart = toMillis(iv.startTime ?? iv.start);
+    const aEnd = toMillis(iv.endTime ?? iv.end);
+    if (!Number.isFinite(aStart) || !Number.isFinite(aEnd) || aEnd <= aStart) {
+      continue;
+    }
+    for (const allowed of allowedIntervals) {
+      const bStart = toMillis(allowed.startTime ?? allowed.start);
+      const bEnd = toMillis(allowed.endTime ?? allowed.end);
+      const start = Math.max(aStart, bStart);
+      const end = Math.min(aEnd, bEnd);
+      if (end > start) {
+        result.push({
+          startTime: new Date(start).toISOString(),
+          endTime: new Date(end).toISOString(),
+        });
+      }
+    }
+  }
+  return result;
+};
+
 module.exports = {
   clipIntervals,
+  getWorkingHourIntervals,
+  hasAllRequiredSkills,
+  intersectIntervals,
   intervalsOverlap,
   mergeIntervals,
   subtractAvailabilityWindows,

@@ -39,3 +39,5 @@ Apply SQL files in order on a fresh database:
 3. `002_interview_bookings_and_holds.sql`
 4. `003_event_scheduling.sql`
 5. `004_interval_bookings_and_event_links.sql` *(Phase 2: interval bookings, GiST overlap exclusion, cancellation, event/round links)*
+6. `005_rooms.sql` *(Shared interview rooms, room_id on holds/bookings, GiST room overlap exclusion)*
+7. `006_notifications.sql` *(Per-user notifications table and unread index)*
