@@ -136,9 +136,13 @@ export function EventDetailPage() {
   const [roundToDelete, setRoundToDelete] = useState(null);
   const [deletingRound, setDeletingRound] = useState(false);
 
-  // Candidates form
-  const [candidateIdInput, setCandidateIdInput] = useState("");
-  const [enrolling, setEnrolling] = useState(false);
+  // Candidates search & enrol
+  const [candidateSearch, setCandidateSearch] = useState("");
+  const [searchResults, setSearchResults] = useState([]);
+  const [searchingCandidates, setSearchingCandidates] = useState(false);
+  const [searchError, setSearchError] = useState("");
+  const searchRequestIdRef = useRef(0);
+  const [enrollingCandidateId, setEnrollingCandidateId] = useState(null);
   const [candidateToRemove, setCandidateToRemove] = useState(null);
   const [removingCandidate, setRemovingCandidate] = useState(false);
 
@@ -566,29 +570,59 @@ export function EventDetailPage() {
   }
 
   // Candidates handlers
-  async function handleEnrollCandidate(e) {
-    e.preventDefault();
-    setActionError("");
-    setActionSuccess("");
-
-    const candId = Number(candidateIdInput);
-    if (!Number.isSafeInteger(candId) || candId < 1) {
-      setActionError("Candidate ID must be a positive whole number.");
+  useEffect(() => {
+    const trimmed = candidateSearch.trim();
+    if (trimmed.length < 2) {
+      searchRequestIdRef.current += 1;
+      setSearchResults([]);
+      setSearchingCandidates(false);
+      setSearchError("");
       return;
     }
 
-    setEnrolling(true);
+    const requestId = ++searchRequestIdRef.current;
+    setSearchingCandidates(true);
+    setSearchError("");
+
+    const timer = setTimeout(async () => {
+      try {
+        const data = await api.searchCandidates(trimmed);
+        if (!isMountedRef.current || requestId !== searchRequestIdRef.current) {
+          return;
+        }
+        setSearchResults(data.candidates);
+      } catch (err) {
+        if (!isMountedRef.current || requestId !== searchRequestIdRef.current) {
+          return;
+        }
+        setSearchError(err.message || "Could not search candidates.");
+        setSearchResults([]);
+      } finally {
+        if (isMountedRef.current && requestId === searchRequestIdRef.current) {
+          setSearchingCandidates(false);
+        }
+      }
+    }, 300);
+
+    return () => clearTimeout(timer);
+  }, [candidateSearch]);
+
+  async function handleEnrollCandidate(candidate) {
+    setActionError("");
+    setActionSuccess("");
+    const candIdStr = String(candidate.id);
+    setEnrollingCandidateId(candIdStr);
+
     try {
-      await api.enrollCandidate(eventId, candId);
+      await api.enrollCandidate(eventId, Number(candidate.id));
       const listRes = await api.getEventCandidates(eventId);
       setCandidates(listRes.candidates);
       markScheduleStaleIfNeeded();
-      setCandidateIdInput("");
-      setActionSuccess("Candidate enrolled.");
+      setActionSuccess(`${candidate.name} enrolled.`);
     } catch (err) {
       setActionError(err.message || "Could not enrol candidate.");
     } finally {
-      setEnrolling(false);
+      setEnrollingCandidateId(null);
     }
   }
 
@@ -1322,37 +1356,85 @@ export function EventDetailPage() {
 
           <div className="card">
             <h2 className="card-title">Enrol candidate</h2>
-            <form className="form-stack" onSubmit={handleEnrollCandidate}>
+            <div className="form-stack">
               <div className="form-field">
-                <label className="form-label" htmlFor="enroll-candidate-id">
-                  Candidate ID
+                <label className="form-label" htmlFor="candidate-search-input">
+                  Search candidates
                 </label>
                 <input
-                  id="enroll-candidate-id"
+                  id="candidate-search-input"
                   className="form-input"
-                  type="number"
-                  min="1"
-                  step="1"
-                  value={candidateIdInput}
+                  type="search"
+                  value={candidateSearch}
+                  maxLength={100}
                   onChange={(e) => {
-                    setCandidateIdInput(e.target.value);
+                    setCandidateSearch(e.target.value);
                     clearActionError();
                   }}
-                  placeholder="e.g. 1"
-                  required
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                    }
+                  }}
+                  placeholder="Search by name or email..."
                 />
                 <p className="form-hint">
-                  Enter the numeric user ID of a registered candidate.
+                  Type at least 2 characters to search registered candidates.
                 </p>
               </div>
-              <button
-                type="submit"
-                className="btn btn-primary btn-full"
-                disabled={enrolling}
-              >
-                {enrolling ? "Enrolling..." : "Enrol candidate"}
-              </button>
-            </form>
+
+              {candidateSearch.trim().length >= 2 && (
+                <div>
+                  {searchingCandidates ? (
+                    <LoadingState message="Searching candidates..." />
+                  ) : searchError ? (
+                    <div className="alert alert-error" role="alert">
+                      <span>{searchError}</span>
+                    </div>
+                  ) : searchResults.length === 0 ? (
+                    <EmptyState message="No matching candidates found." />
+                  ) : (
+                    <div className="config-list">
+                      {searchResults.length >= 20 && (
+                        <div className="warning-inline">
+                          Showing the first 20 matches. Type more to narrow it
+                          down.
+                        </div>
+                      )}
+                      {searchResults.map((cand) => {
+                        const isEnrolled = candidateNameById.has(
+                          String(cand.id)
+                        );
+                        const isEnrollingThis =
+                          enrollingCandidateId === String(cand.id);
+                        return (
+                          <div key={cand.id} className="config-row">
+                            <div>
+                              <strong>{cand.name}</strong>
+                              <p className="event-meta">{cand.email}</p>
+                            </div>
+                            {isEnrolled ? (
+                              <span className="status-badge status-badge-active">
+                                Already enrolled
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn btn-primary"
+                                disabled={isEnrollingThis}
+                                onClick={() => handleEnrollCandidate(cand)}
+                              >
+                                {isEnrollingThis ? "Enrolling..." : "Enrol"}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}

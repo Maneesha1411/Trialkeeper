@@ -222,7 +222,8 @@ export function ProfilePage() {
                 </button>
               </div>
               <p className="form-hint" style={{ marginTop: "var(--space-1)" }}>
-                Give this to your coordinator so they can enrol you in an event.
+                Share your registered email or candidate ID with your
+                coordinator.
               </p>
             </div>
           )}

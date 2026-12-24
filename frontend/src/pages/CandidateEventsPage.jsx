@@ -50,8 +50,8 @@ export function CandidateEventsPage() {
         <div className="card">
           <div className="empty-inline">
             <p style={{ marginTop: 0 }}>
-              You are not enrolled in any event yet. Give your candidate ID to
-              your coordinator.
+              You are not enrolled in any event yet. Share your registered
+              email or candidate ID with your coordinator.
             </p>
             <Link to="/candidate/profile" className="btn btn-primary">
               Go to Profile

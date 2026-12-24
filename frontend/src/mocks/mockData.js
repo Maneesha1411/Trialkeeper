@@ -26,6 +26,24 @@ export const DEMO_USERS = [
     skill_tags: ["Scheduling", "Operations"],
     created_at: "2026-01-10T09:10:00.000Z",
   },
+  {
+    id: 4,
+    name: "Priya Sharma",
+    email: "priya.sharma@example.com",
+    password: "password123",
+    role: "candidate",
+    skill_tags: ["React", "TypeScript"],
+    created_at: "2026-01-11T10:00:00.000Z",
+  },
+  {
+    id: 5,
+    name: "Samira Khan",
+    email: "samira.khan@example.com",
+    password: "password123",
+    role: "candidate",
+    skill_tags: ["Node.js", "PostgreSQL"],
+    created_at: "2026-01-11T10:15:00.000Z",
+  },
 ];
 
 function futureSlotIso(daysFromNow, startHour, durationMinutes) {
