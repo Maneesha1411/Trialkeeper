@@ -27,9 +27,20 @@ export function LoginPage() {
   const [submitting, setSubmitting] = useState(false);
 
   const registeredMessage = location.state?.registeredMessage || "";
+  const fromLocation = location.state?.from;
+
+  function getPostLoginPath(role) {
+    if (fromLocation?.pathname) {
+      const target = `${fromLocation.pathname}${fromLocation.search || ""}`;
+      if (target.startsWith(`/${role}`)) {
+        return target;
+      }
+    }
+    return getHomePathForRole(role);
+  }
 
   if (!isCheckingSession && isAuthenticated && user) {
-    return <Navigate to={getHomePathForRole(user.role)} replace />;
+    return <Navigate to={getPostLoginPath(user.role)} replace />;
   }
 
   async function handleSubmit(event) {
@@ -40,7 +51,7 @@ export function LoginPage() {
 
     try {
       const loggedInUser = await login({ email, password });
-      navigate(getHomePathForRole(loggedInUser.role), { replace: true });
+      navigate(getPostLoginPath(loggedInUser.role), { replace: true });
     } catch (err) {
       setError(err.message || "Could not sign in.");
     } finally {

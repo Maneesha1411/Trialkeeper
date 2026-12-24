@@ -21,6 +21,7 @@ import { CoordinatorHomePage } from "./pages/CoordinatorHomePage";
 import { EventDetailPage } from "./pages/EventDetailPage";
 import { EventsPage } from "./pages/EventsPage";
 import { InterviewerHomePage } from "./pages/InterviewerHomePage";
+import { InterviewerInterviewsPage } from "./pages/InterviewerInterviewsPage";
 import { LoginPage } from "./pages/LoginPage";
 import { ProfilePage } from "./pages/ProfilePage";
 import { RegisterPage } from "./pages/RegisterPage";
@@ -102,6 +103,7 @@ export function App() {
                   </Suspense>
                 }
               />
+              <Route path="interviews" element={<InterviewerInterviewsPage />} />
               <Route path="profile" element={<ProfilePage />} />
             </Route>
           </Route>

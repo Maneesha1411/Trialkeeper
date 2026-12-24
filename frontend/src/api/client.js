@@ -452,8 +452,9 @@ export const api = {
     };
   },
 
-  async getEventSlots(eventId) {
-    const data = await request(`/api/events/${eventId}/slots`, {
+  async getEventSlots(eventId, roundId) {
+    const query = roundId ? `?roundId=${encodeURIComponent(roundId)}` : "";
+    const data = await request(`/api/events/${eventId}/slots${query}`, {
       method: "GET",
       notFoundFallback: "Booking isn't available yet.",
     });
@@ -468,18 +469,82 @@ export const api = {
     };
   },
 
-  async getMyBookings() {
-    const data = await request("/api/bookings/me", {
-      method: "GET",
-      notFoundFallback: "Booking isn't available yet.",
-    });
+  async getMyBookings(status = "confirmed") {
+    const data = await request(
+      `/api/bookings/me?status=${encodeURIComponent(status)}`,
+      {
+        method: "GET",
+        notFoundFallback: "Booking isn't available yet.",
+      }
+    );
     return {
       bookings: Array.isArray(data.bookings)
         ? data.bookings.map((b) => ({
             id: String(b.id),
             availabilityId: String(b.availabilityId),
+            interviewerId: b.interviewerId,
             startTime: b.startTime,
             endTime: b.endTime,
+            eventId:
+              b.eventId !== undefined && b.eventId !== null
+                ? String(b.eventId)
+                : null,
+            roundId: b.roundId ?? null,
+            status: b.status || "confirmed",
+            cancelledAt: b.cancelledAt ?? null,
+          }))
+        : [],
+    };
+  },
+
+  async getInterviewerBookings(status = "all") {
+    const data = await request(
+      `/api/bookings/interviewer?status=${encodeURIComponent(status)}`,
+      { method: "GET" }
+    );
+    return {
+      bookings: Array.isArray(data.bookings)
+        ? data.bookings.map((b) => ({
+            id: String(b.id),
+            availabilityId: String(b.availabilityId),
+            candidateId: b.candidateId,
+            candidateName: b.candidateName,
+            candidateEmail: b.candidateEmail,
+            startTime: b.startTime,
+            endTime: b.endTime,
+            eventId:
+              b.eventId !== undefined && b.eventId !== null
+                ? String(b.eventId)
+                : null,
+            roundId: b.roundId ?? null,
+            status: b.status || "confirmed",
+            cancelledAt: b.cancelledAt ?? null,
+          }))
+        : [],
+    };
+  },
+
+  async getEventBookings(eventId, status = "all") {
+    const data = await request(
+      `/api/events/${eventId}/bookings?status=${encodeURIComponent(status)}`,
+      { method: "GET" }
+    );
+    return {
+      bookings: Array.isArray(data.bookings)
+        ? data.bookings.map((b) => ({
+            id: String(b.id),
+            availabilityId: String(b.availabilityId),
+            candidateId: b.candidateId,
+            candidateName: b.candidateName,
+            candidateEmail: b.candidateEmail,
+            interviewerId: b.interviewerId,
+            interviewerName: b.interviewerName,
+            interviewerEmail: b.interviewerEmail,
+            roundId: b.roundId ?? null,
+            startTime: b.startTime,
+            endTime: b.endTime,
+            status: b.status || "confirmed",
+            cancelledAt: b.cancelledAt ?? null,
           }))
         : [],
     };
@@ -495,27 +560,53 @@ export const api = {
     };
   },
 
-  async createBookingHold(availabilityId) {
+  async createBookingHold({
+    availabilityId,
+    startTime,
+    endTime,
+    eventId,
+    roundId,
+  }) {
     const data = await request("/api/bookings/holds", {
       method: "POST",
-      body: { availabilityId: String(availabilityId) },
+      body: {
+        availabilityId: String(availabilityId),
+        startTime,
+        endTime,
+        eventId: String(eventId),
+        roundId,
+      },
     });
     const rawHold = data.hold || {};
     return {
       message: data.message,
       hold: {
+        holdId:
+          rawHold.id !== undefined && rawHold.id !== null
+            ? String(rawHold.id)
+            : null,
         availabilityId: String(
           rawHold.availabilityId ?? rawHold.availability_id ?? availabilityId
         ),
+        startTime: rawHold.startTime ?? rawHold.start_time ?? startTime,
+        endTime: rawHold.endTime ?? rawHold.end_time ?? endTime,
+        eventId: rawHold.eventId ?? rawHold.event_id ?? String(eventId),
+        roundId: rawHold.roundId ?? rawHold.round_id ?? roundId,
         expiresAt: rawHold.expiresAt ?? rawHold.expires_at,
       },
     };
   },
 
-  async confirmBooking(availabilityId) {
+  async releaseBookingHold(holdId) {
+    return request(`/api/bookings/holds/${encodeURIComponent(holdId)}`, {
+      method: "DELETE",
+    });
+  },
+
+  async confirmBooking(holdId) {
     const data = await request("/api/bookings/confirm", {
       method: "POST",
-      body: { availabilityId: String(availabilityId) },
+      body: { holdId: String(holdId) },
     });
     const rawBooking = data.booking || {};
     return {
@@ -523,13 +614,17 @@ export const api = {
       booking: {
         id: String(rawBooking.id),
         availabilityId: String(
-          rawBooking.availabilityId ??
-            rawBooking.availability_id ??
-            availabilityId
+          rawBooking.availabilityId ?? rawBooking.availability_id
         ),
         candidateId: rawBooking.candidateId ?? rawBooking.candidate_id,
         createdAt: rawBooking.createdAt ?? rawBooking.created_at,
       },
     };
+  },
+
+  async cancelBooking(bookingId) {
+    return request(`/api/bookings/${encodeURIComponent(bookingId)}`, {
+      method: "DELETE",
+    });
   },
 };
