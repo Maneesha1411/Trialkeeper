@@ -26,7 +26,10 @@ TrialKeeper is an interview scheduling web application for hiring events. It hel
 - Configure event **Working hours** (weekday + local `HH:MM` windows), **Rounds** (order, duration, required skills), and **Candidates** (search by name or email and enrol/remove).
 - Manage shared interview **Rooms** (name, location, capacity).
 - View and cancel event bookings on the **Bookings** tab, and copy a candidate booking link.
-- Generate draft schedules on the **Schedule** tab using the Python OR-Tools solver.
+- Generate and save versioned draft schedules on the **Schedule** tab using the Python OR-Tools solver.
+- Review event schedule history (`draft`, `published`, `discarded`, and `superseded` versions), inspect saved schedules, and discard drafts.
+- Manually change the assigned room for a draft interview from available rooms at that time.
+- Publish a draft schedule to atomically create confirmed bookings and notify the involved candidates and interviewers.
 - Receive and manage in-app notifications from the header bell.
 
 ---
@@ -97,7 +100,7 @@ TrialKeeper combines three layers in PostgreSQL inside `backend/src/controllers/
 
 ## Database Tables & Migration Order
 
-Apply the SQL files in `backend/` in order (`000` through `006`):
+Apply the SQL files in `backend/` in order (`000` through `007`):
 
 1. **`000_create_users.sql`**: `users` (id, name, email, password_hash, role, skill_tags, created_at) with case-insensitive unique email index.
 2. **`001_user_profiles_and_interviewer_availability.sql`**: Enables `btree_gist`, ensures `skill_tags` on `users`, creates `interviewer_availability` with non-overlapping GiST constraint.
@@ -106,6 +109,7 @@ Apply the SQL files in `backend/` in order (`000` through `006`):
 5. **`004_interval_bookings_and_event_links.sql`**: Upgrades `availability_holds` and `interview_bookings` to sub-interval `[start_time, end_time)` bookings with `event_id`, `round_id`, `status`, `cancelled_at`, `cancelled_by`, and GiST exclusion constraints.
 6. **`005_rooms.sql`**: Creates `rooms` (case-insensitive unique name), adds `room_id` to `availability_holds` and `interview_bookings`, and adds `interview_bookings_no_room_overlap`.
 7. **`006_notifications.sql`**: Creates `notifications` (per-user type, title, message, event_id, is_read, created_at).
+8. **`007_schedule_drafts_and_publishing.sql`**: Creates `schedules` (versioned per event with `draft`, `published`, `discarded`, and `superseded` statuses), `schedule_assignments` (with per-schedule GiST non-overlap constraints for interviewer, candidate, and room), and `schedule_unscheduled`; adds `source_schedule_id` to `interview_bookings`; and adds triggers enforcing draft-only edits/deletes and immutable published metadata.
 
 ---
 
@@ -115,7 +119,7 @@ The backend, solver, and frontend each need their own PowerShell terminal, opene
 
 ### 1. Database (PostgreSQL)
 1. Install PostgreSQL (with `btree_gist` available, included in standard PostgreSQL installations).
-2. Create a database (for example `trialkeeper`) and run migrations `000` through `006` in order using `psql`:
+2. Create a database (for example `trialkeeper`) and run migrations `000` through `007` in order using `psql`:
    ```powershell
    psql -U postgres -d trialkeeper -f backend/000_create_users.sql
    psql -U postgres -d trialkeeper -f backend/001_user_profiles_and_interviewer_availability.sql
@@ -124,6 +128,7 @@ The backend, solver, and frontend each need their own PowerShell terminal, opene
    psql -U postgres -d trialkeeper -f backend/004_interval_bookings_and_event_links.sql
    psql -U postgres -d trialkeeper -f backend/005_rooms.sql
    psql -U postgres -d trialkeeper -f backend/006_notifications.sql
+   psql -U postgres -d trialkeeper -f backend/007_schedule_drafts_and_publishing.sql
    ```
 
 ### 2. Backend (`backend/`)
@@ -218,6 +223,5 @@ Measured with 3 rounds over one 8-hour day on 2 CPU cores:
 
 ## Limitations
 
-- **Draft schedules only**: Generated schedules are displayed as drafts and are not saved to the database or converted into bookings.
 - **No automatic rescheduling**: If a booking is cancelled or availability changes, interviews are not automatically re-assigned.
 - **In-app notifications only**: Notifications are stored in the database and shown in the app's header bell; email or push notifications are not sent.
