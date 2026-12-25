@@ -70,6 +70,7 @@ test("client normalizes generate and retrieval responses and handles 404 DRAFT_N
               candidateId: "21",
               roundId: "screen",
               interviewerId: "2",
+              interviewerName: "Samira Khan",
               roomId: "9",
               roomName: "Room Alpha",
               startTime: "2027-01-04T09:00:00.000Z",
@@ -113,6 +114,7 @@ test("client normalizes generate and retrieval responses and handles 404 DRAFT_N
                 roundId: "screen",
                 candidateId: "21",
                 interviewerId: "2",
+                interviewerName: "Samira Khan",
                 availabilityId: "101",
                 roomId: "9",
                 roomName: "Room Alpha",
@@ -145,6 +147,7 @@ test("client normalizes generate and retrieval responses and handles 404 DRAFT_N
   assert.equal(generated.draftStatus, "draft");
   assert.equal(generated.status, "partial");
   assert.equal(generated.schedule[0].roomName, "Room Alpha");
+  assert.equal(generated.schedule[0].interviewerName, "Samira Khan");
 
   const fetched = await api.getScheduleById("10");
   assert.equal(fetched.schedule.scheduleId, "10");
@@ -152,6 +155,7 @@ test("client normalizes generate and retrieval responses and handles 404 DRAFT_N
   assert.equal(fetched.schedule.status, "partial");
   assert.equal(fetched.schedule.schedule.length, 1);
   assert.equal(fetched.schedule.schedule[0].roomId, "9");
+  assert.equal(fetched.schedule.schedule[0].interviewerName, "Samira Khan");
   assert.equal(fetched.schedule.unscheduled.length, 1);
 });
 
@@ -336,6 +340,7 @@ test("client getAssignmentAvailableRooms and updateAssignmentRoom send expected 
             roundId: "screen",
             candidateId: "21",
             interviewerId: "2",
+            interviewerName: "Samira Khan",
             availabilityId: "101",
             roomId: parsedBody.roomId,
             roomName: parsedBody.roomId === null ? null : "Room Echo",
@@ -360,11 +365,13 @@ test("client getAssignmentAvailableRooms and updateAssignmentRoom send expected 
   assert.deepEqual(JSON.parse(seen[1].options.body), { roomId: "5" });
   assert.equal(updated.assignment.roomId, "5");
   assert.equal(updated.assignment.roomName, "Room Echo");
+  assert.equal(updated.assignment.interviewerName, "Samira Khan");
 
   const cleared = await api.updateAssignmentRoom("10", "99", null);
   assert.deepEqual(JSON.parse(seen[2].options.body), { roomId: null });
   assert.equal(cleared.assignment.roomId, null);
   assert.equal(cleared.assignment.roomName, null);
+  assert.equal(cleared.assignment.interviewerName, "Samira Khan");
 
   await assert.rejects(
     () => api.updateAssignmentRoom("10", "99", "3"),
@@ -537,7 +544,9 @@ test("mockServer enforces room availability across draft assignments, bookings, 
     }
   );
   assert.equal(patchRes.status, 200);
-  assert.equal((await patchRes.json()).assignment.roomName, "Delta");
+  const patchJson = await patchRes.json();
+  assert.equal(patchJson.assignment.roomName, "Delta");
+  assert.ok(patchJson.assignment.interviewerName);
 
   const readBack = await (
     await handleMockRequest("/api/schedules/1", {
@@ -547,6 +556,10 @@ test("mockServer enforces room availability across draft assignments, bookings, 
   ).json();
   assert.equal(readBack.schedule.assignments[0].roomId, "4");
   assert.equal(readBack.schedule.assignments[0].roomName, "Delta");
+  assert.equal(
+    readBack.schedule.assignments[0].interviewerName,
+    patchJson.assignment.interviewerName
+  );
 
   // Missing assignment, missing room, and non-draft schedule return expected errors
   const missingAssign = await handleMockRequest(
