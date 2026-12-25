@@ -1,5 +1,6 @@
 const pool = require("../config/db");
 const { loadSchedulingContext } = require("../services/schedulingDataService");
+const { mergeScheduleDiagnostics } = require("../services/schedulingDiagnosticsService");
 const { requestSchedule } = require("../services/schedulingSolverClient");
 const { validateSolverResponse } = require("../services/schedulingValidation");
 const {
@@ -163,6 +164,8 @@ const generateSchedule = async (req, res) => {
       excludedCandidates,
       eligibleInterviewers,
       interviewerNamesById = {},
+      candidateDiagnosticsById = new Map(),
+      interviewerDiagnosticsPool = [],
     } = context;
 
     const excludedEntries = buildUnscheduledEntries(
@@ -202,6 +205,15 @@ const generateSchedule = async (req, res) => {
           )
         );
       }
+
+      finalResponse.diagnostics = mergeScheduleDiagnostics({
+        finalResponse,
+        pythonDiagnostics: null,
+        excludedCandidates,
+        candidateDiagnosticsById,
+        interviewerDiagnosticsPool,
+        fullRequest,
+      });
 
       const savedSchedule = await persistDraftSchedule(pool, {
         eventId: String(req.body.eventId),
@@ -286,6 +298,15 @@ const generateSchedule = async (req, res) => {
           : {}),
       }));
     }
+
+    finalResponse.diagnostics = mergeScheduleDiagnostics({
+      finalResponse,
+      pythonDiagnostics: solverResult.body.diagnostics || null,
+      excludedCandidates,
+      candidateDiagnosticsById,
+      interviewerDiagnosticsPool,
+      fullRequest,
+    });
 
     const savedSchedule = await persistDraftSchedule(pool, {
       eventId: String(req.body.eventId),

@@ -1,6 +1,6 @@
 from datetime import date, datetime, time, timedelta, timezone
 from enum import Enum
-from typing import Annotated
+from typing import Annotated, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import (
@@ -244,9 +244,71 @@ class ScheduleStatus(str, Enum):
     ERROR = "error"
 
 
+class DiagnosticSeverity(str, Enum):
+    BLOCKER = "blocker"
+    WARNING = "warning"
+
+
+class DiagnosticConfidence(str, Enum):
+    PROVEN = "proven"
+    CONTRIBUTING = "contributing"
+    POSSIBLE = "possible"
+
+
+class DiagnosticCheckStatus(str, Enum):
+    PASSED = "passed"
+    FAILED = "failed"
+    CONTRIBUTING = "contributing"
+    UNKNOWN = "unknown"
+
+
+class DiagnosticCheck(SchemaModel):
+    constraint: NonEmptyString
+    status: DiagnosticCheckStatus
+    detail: str | None = None
+
+
+class SuggestedAction(SchemaModel):
+    action: NonEmptyString
+    target_area: str | None = None
+
+
+class InterviewDiagnostic(SchemaModel):
+    candidate_id: NonEmptyString
+    round_id: NonEmptyString
+    severity: DiagnosticSeverity
+    confidence: DiagnosticConfidence
+    primary_reason_code: NonEmptyString
+    reason_codes: list[NonEmptyString] = Field(default_factory=list)
+    summary: NonEmptyString
+    evidence: dict[str, Any] = Field(default_factory=dict)
+    checks: list[DiagnosticCheck] = Field(default_factory=list)
+    suggested_actions: list[SuggestedAction] = Field(default_factory=list)
+
+
+class DiagnosticsSummary(SchemaModel):
+    total_requested: NonNegativeInt
+    scheduled_count: NonNegativeInt
+    unscheduled_count: NonNegativeInt
+    by_reason: dict[str, int] = Field(default_factory=dict)
+
+
+class ExecutionDiagnostic(SchemaModel):
+    category: NonEmptyString
+    solver_status: str | None = None
+    message: NonEmptyString
+
+
+class ScheduleDiagnostics(SchemaModel):
+    summary: DiagnosticsSummary
+    interviews: list[InterviewDiagnostic] = Field(default_factory=list)
+    execution: ExecutionDiagnostic | None = None
+
+
 class SchedulingResponse(SchemaModel):
     status: ScheduleStatus
     message: NonEmptyString
     schedule: list[ScheduledInterview]
     unscheduled: list[UnscheduledInterview]
     errors: list[SchedulingError]
+    diagnostics: ScheduleDiagnostics | None = None

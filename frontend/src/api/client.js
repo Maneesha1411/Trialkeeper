@@ -210,6 +210,16 @@ export function normalizeScheduleDraft(raw) {
     })),
     unscheduled: Array.isArray(raw.unscheduled) ? raw.unscheduled : [],
     errors: Array.isArray(raw.errors) ? raw.errors : [],
+    diagnostics:
+      raw.diagnostics && typeof raw.diagnostics === "object"
+        ? {
+            summary: raw.diagnostics.summary ?? null,
+            interviews: Array.isArray(raw.diagnostics.interviews)
+              ? raw.diagnostics.interviews
+              : [],
+            execution: raw.diagnostics.execution ?? null,
+          }
+        : null,
     publishedBy: raw.publishedBy ?? null,
     publishedAt: raw.publishedAt ?? null,
     createdAt: raw.createdAt ?? null,

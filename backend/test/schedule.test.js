@@ -945,3 +945,491 @@ test("generateSchedule includes interviewerName alongside interviewerId for mult
     ]
   );
 });
+
+test("Node candidate diagnostics distinguish missing, past, and booking/hold buffer conflicts", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2027-01-04T09:30:00.000Z") });
+  fixture.event.candidate_buffer_minutes = 15;
+  fixture.candidates = [
+    // 21: no availability configured
+    { candidate_id: 21, start_time: null, end_time: null },
+    // 22: availability entirely in the past
+    {
+      candidate_id: 22,
+      start_time: new Date("2027-01-04T08:00:00Z"),
+      end_time: new Date("2027-01-04T09:15:00Z"),
+    },
+    // 23: future availability consumed by confirmed booking + 15m buffer
+    {
+      candidate_id: 23,
+      start_time: new Date("2027-01-04T10:00:00Z"),
+      end_time: new Date("2027-01-04T11:00:00Z"),
+    },
+  ];
+  fixture.conflicts = [
+    {
+      candidate_id: 23,
+      interviewer_id: 99,
+      room_id: null,
+      start_time: new Date("2027-01-04T10:15:00Z"),
+      end_time: new Date("2027-01-04T10:45:00Z"),
+    },
+  ];
+
+  const response = await request("POST", "/api/schedules/generate", {
+    token: tokenFor(1, "coordinator"),
+    body: { eventId: "5" },
+  });
+  const body = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(body.status, "unschedulable");
+  assert.equal(body.diagnostics.summary.totalRequested, 3);
+  assert.equal(body.diagnostics.summary.scheduledCount, 0);
+  assert.equal(body.diagnostics.summary.unscheduledCount, 3);
+
+  const byCand = Object.fromEntries(
+    body.diagnostics.interviews.map((d) => [d.candidateId, d])
+  );
+  assert.equal(byCand["21"].primaryReasonCode, "CANDIDATE_AVAILABILITY_MISSING");
+  assert.equal(byCand["22"].primaryReasonCode, "CANDIDATE_AVAILABILITY_IN_PAST");
+  assert.equal(byCand["23"].primaryReasonCode, "CANDIDATE_AVAILABILITY_CONFLICT");
+  assert.equal(byCand["23"].evidence.conflictIntervalCount, 1);
+  assert.equal(byCand["23"].evidence.candidateBufferMinutes, 15);
+});
+
+test("Node interviewer reconciliation overrides false Python SKILL_SHORTAGE when qualified interviewer availability is consumed", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2027-01-04T08:00:00.000Z") });
+  fixture.rounds = [
+    {
+      round_id: "screen",
+      round_order: 1,
+      duration_minutes: 30,
+      required_skills: ["JavaScript"],
+    },
+  ];
+  fixture.interviewers = [
+    { interviewer_id: 31, interviewer_name: "Jordan Lee", skill_tags: ["JavaScript"] },
+    { interviewer_id: 32, interviewer_name: "Taylor Morgan", skill_tags: ["Python"] },
+  ];
+  fixture.interviewerAvailability = [
+    {
+      interviewer_id: 31,
+      start_time: new Date("2027-01-04T09:00:00Z"),
+      end_time: new Date("2027-01-04T10:00:00Z"),
+    },
+    {
+      interviewer_id: 32,
+      start_time: new Date("2027-01-04T09:00:00Z"),
+      end_time: new Date("2027-01-04T12:00:00Z"),
+    },
+  ];
+  // Confirmed booking consumes all of Jordan Lee's (31) availability
+  fixture.conflicts = [
+    {
+      candidate_id: 99,
+      interviewer_id: 31,
+      room_id: null,
+      start_time: new Date("2027-01-04T09:00:00Z"),
+      end_time: new Date("2027-01-04T10:00:00Z"),
+    },
+  ];
+
+  global.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        status: "unschedulable",
+        message: "No required interviews could be scheduled.",
+        schedule: [],
+        unscheduled: [
+          {
+            candidateId: "21",
+            roundId: "screen",
+            reasonCode: "NO_COMPATIBLE_ASSIGNMENT",
+            message: "No qualified interviewer.",
+          },
+        ],
+        errors: [],
+        diagnostics: {
+          summary: {
+            totalRequested: 1,
+            scheduledCount: 0,
+            unscheduledCount: 1,
+            byReason: { SKILL_SHORTAGE: 1 },
+          },
+          interviews: [
+            {
+              candidateId: "21",
+              roundId: "screen",
+              severity: "blocker",
+              confidence: "proven",
+              primaryReasonCode: "SKILL_SHORTAGE",
+              reasonCodes: ["SKILL_SHORTAGE"],
+              summary: "No interviewer has all required skills (javascript).",
+              evidence: { qualifiedInterviewerCount: 0 },
+              checks: [{ constraint: "interviewer_skills", status: "failed" }],
+              suggestedActions: [],
+            },
+          ],
+          execution: null,
+        },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } }
+    );
+
+  const response = await request("POST", "/api/schedules/generate", {
+    token: tokenFor(1, "coordinator"),
+    body: { eventId: "5" },
+  });
+  const body = await response.json();
+
+  assert.equal(response.status, 200);
+  const diag = body.diagnostics.interviews[0];
+  assert.equal(diag.primaryReasonCode, "INTERVIEWER_AVAILABILITY_SHORTAGE");
+  assert.equal(diag.evidence.qualifiedInterviewerCount, 1);
+  assert.equal(diag.evidence.qualifiedConflictIntervalCount, 1);
+  assert.equal(body.diagnostics.summary.byReason.INTERVIEWER_AVAILABILITY_SHORTAGE, 1);
+});
+
+test("diagnostics merge Node-excluded and Python-evaluated multi-round candidates without duplicates and preserve backward compatibility", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2027-01-04T08:00:00.000Z") });
+  fixture.rounds = [
+    { round_id: "r1", round_order: 1, duration_minutes: 30, required_skills: ["JavaScript"] },
+    { round_id: "r2", round_order: 2, duration_minutes: 30, required_skills: ["JavaScript"] },
+  ];
+  fixture.candidates = [
+    {
+      candidate_id: 21,
+      start_time: new Date("2027-01-04T09:00:00Z"),
+      end_time: new Date("2027-01-04T12:00:00Z"),
+    },
+    { candidate_id: 22, start_time: null, end_time: null },
+  ];
+
+  // Simulate solver returning no `diagnostics` property (backward compatibility)
+  global.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        status: "partial",
+        message: "A partial schedule was generated.",
+        schedule: [
+          {
+            candidateId: "21",
+            roundId: "r1",
+            interviewerId: "31",
+            startTime: "2027-01-04T09:00:00.000Z",
+            endTime: "2027-01-04T09:30:00.000Z",
+          },
+        ],
+        unscheduled: [
+          {
+            candidateId: "21",
+            roundId: "r2",
+            reasonCode: "RESOURCE_CONFLICT",
+            message: "No conflict-free assignment was selected for this interview.",
+          },
+        ],
+        errors: [],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } }
+    );
+
+  const response = await request("POST", "/api/schedules/generate", {
+    token: tokenFor(1, "coordinator"),
+    body: { eventId: "5" },
+  });
+  const body = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(body.diagnostics.summary.totalRequested, 4);
+  assert.equal(body.diagnostics.summary.scheduledCount, 1);
+  assert.equal(body.diagnostics.summary.unscheduledCount, 3);
+  assert.equal(body.diagnostics.interviews.length, 3);
+  assert.ok(
+    !body.diagnostics.interviews.some(
+      (d) => d.candidateId === "21" && d.roundId === "r1"
+    )
+  );
+  const keys = body.diagnostics.interviews.map((d) => `${d.candidateId}:${d.roundId}`);
+  assert.equal(new Set(keys).size, 3);
+});
+
+test("candidate diagnostics distinguish outside-event availability from missing availability and handle partial availability", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2027-01-04T08:00:00.000Z") });
+  fixture.candidates = [
+    // 21: no availability at all
+    { candidate_id: 21, has_any_availability: false, start_time: null, end_time: null },
+    // 22: availability outside event date range
+    { candidate_id: 22, has_any_availability: true, start_time: null, end_time: null },
+    // 23: partial availability remaining after booking leaves 10:00-12:00 free
+    {
+      candidate_id: 23,
+      has_any_availability: true,
+      start_time: new Date("2027-01-04T09:00:00Z"),
+      end_time: new Date("2027-01-04T12:00:00Z"),
+    },
+  ];
+  fixture.conflicts = [
+    {
+      candidate_id: 23,
+      interviewer_id: 99,
+      room_id: null,
+      start_time: new Date("2027-01-04T09:00:00Z"),
+      end_time: new Date("2027-01-04T10:00:00Z"),
+    },
+  ];
+
+  global.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        status: "success",
+        message: "All required interviews were scheduled.",
+        schedule: [
+          {
+            candidateId: "23",
+            roundId: "screen",
+            interviewerId: "31",
+            startTime: "2027-01-04T10:00:00.000Z",
+            endTime: "2027-01-04T10:30:00.000Z",
+          },
+        ],
+        unscheduled: [],
+        errors: [],
+        diagnostics: {
+          summary: { totalRequested: 1, scheduledCount: 1, unscheduledCount: 0, byReason: {} },
+          interviews: [],
+          execution: null,
+        },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } }
+    );
+
+  const response = await request("POST", "/api/schedules/generate", {
+    token: tokenFor(1, "coordinator"),
+    body: { eventId: "5" },
+  });
+  const body = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(body.diagnostics.summary.scheduledCount, 1);
+  assert.equal(body.diagnostics.summary.unscheduledCount, 2);
+
+  const byCand = Object.fromEntries(
+    body.diagnostics.interviews.map((d) => [d.candidateId, d])
+  );
+  assert.equal(byCand["21"].primaryReasonCode, "CANDIDATE_AVAILABILITY_MISSING");
+  assert.equal(byCand["21"].confidence, "proven");
+  assert.equal(byCand["22"].primaryReasonCode, "CANDIDATE_AVAILABILITY_OUTSIDE_EVENT");
+  assert.equal(byCand["22"].confidence, "proven");
+  assert.equal(byCand["22"].evidence.hasAnyAvailability, true);
+  assert.equal(byCand["23"], undefined);
+});
+
+test("interviewer reconciliation handles no-availability, outside-event, and mixed causes with cautious confidence", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2027-01-04T09:30:00.000Z") });
+  fixture.rounds = [
+    { round_id: "r_none", round_order: 1, duration_minutes: 30, required_skills: ["Rust"] },
+    { round_id: "r_out", round_order: 2, duration_minutes: 30, required_skills: ["Go"] },
+    { round_id: "r_mixed", round_order: 3, duration_minutes: 30, required_skills: ["JavaScript"] },
+  ];
+  fixture.interviewers = [
+    // 31: qualified for Rust, zero availability rows
+    {
+      interviewer_id: 31,
+      interviewer_name: "Rust NoAvail",
+      skill_tags: ["Rust"],
+      has_event_availability: false,
+      has_any_availability: false,
+    },
+    // 32: qualified for Go, only outside-event availability
+    {
+      interviewer_id: 32,
+      interviewer_name: "Go Outside",
+      skill_tags: ["Go"],
+      has_event_availability: false,
+      has_any_availability: true,
+    },
+    // 33: qualified for JavaScript, past availability only
+    {
+      interviewer_id: 33,
+      interviewer_name: "JS Past",
+      skill_tags: ["JavaScript"],
+      has_event_availability: true,
+      has_any_availability: true,
+    },
+    // 34: qualified for JavaScript, future availability consumed by booking
+    {
+      interviewer_id: 34,
+      interviewer_name: "JS Booked",
+      skill_tags: ["JavaScript"],
+      has_event_availability: true,
+      has_any_availability: true,
+    },
+    // 35: eligible fallback interviewer (Python) so solver runs
+    {
+      interviewer_id: 35,
+      interviewer_name: "Py Eligible",
+      skill_tags: ["Python"],
+      has_event_availability: true,
+      has_any_availability: true,
+    },
+  ];
+  fixture.interviewerAvailability = [
+    {
+      interviewer_id: 33,
+      start_time: new Date("2027-01-04T08:00:00Z"),
+      end_time: new Date("2027-01-04T09:15:00Z"),
+    },
+    {
+      interviewer_id: 34,
+      start_time: new Date("2027-01-04T10:00:00Z"),
+      end_time: new Date("2027-01-04T11:00:00Z"),
+    },
+    {
+      interviewer_id: 35,
+      start_time: new Date("2027-01-04T10:00:00Z"),
+      end_time: new Date("2027-01-04T12:00:00Z"),
+    },
+  ];
+  fixture.conflicts = [
+    {
+      candidate_id: 99,
+      interviewer_id: 34,
+      room_id: null,
+      start_time: new Date("2027-01-04T10:00:00Z"),
+      end_time: new Date("2027-01-04T11:00:00Z"),
+    },
+  ];
+
+  global.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        status: "unschedulable",
+        message: "No required interviews could be scheduled.",
+        schedule: [],
+        unscheduled: [
+          { candidateId: "21", roundId: "r_none", reasonCode: "NO_COMPATIBLE_ASSIGNMENT", message: "none" },
+          { candidateId: "21", roundId: "r_out", reasonCode: "NO_COMPATIBLE_ASSIGNMENT", message: "none" },
+          { candidateId: "21", roundId: "r_mixed", reasonCode: "NO_COMPATIBLE_ASSIGNMENT", message: "none" },
+        ],
+        errors: [],
+        diagnostics: {
+          summary: { totalRequested: 3, scheduledCount: 0, unscheduledCount: 3, byReason: { SKILL_SHORTAGE: 3 } },
+          interviews: [
+            {
+              candidateId: "21",
+              roundId: "r_none",
+              severity: "blocker",
+              confidence: "proven",
+              primaryReasonCode: "SKILL_SHORTAGE",
+              reasonCodes: ["SKILL_SHORTAGE"],
+              summary: "missing",
+              evidence: { qualifiedInterviewerCount: 0 },
+              checks: [],
+              suggestedActions: [],
+            },
+            {
+              candidateId: "21",
+              roundId: "r_out",
+              severity: "blocker",
+              confidence: "proven",
+              primaryReasonCode: "SKILL_SHORTAGE",
+              reasonCodes: ["SKILL_SHORTAGE"],
+              summary: "missing",
+              evidence: { qualifiedInterviewerCount: 0 },
+              checks: [],
+              suggestedActions: [],
+            },
+            {
+              candidateId: "21",
+              roundId: "r_mixed",
+              severity: "blocker",
+              confidence: "proven",
+              primaryReasonCode: "SKILL_SHORTAGE",
+              reasonCodes: ["SKILL_SHORTAGE"],
+              summary: "missing",
+              evidence: { qualifiedInterviewerCount: 0 },
+              checks: [],
+              suggestedActions: [],
+            },
+          ],
+          execution: null,
+        },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } }
+    );
+
+  const response = await request("POST", "/api/schedules/generate", {
+    token: tokenFor(1, "coordinator"),
+    body: { eventId: "5" },
+  });
+  const body = await response.json();
+
+  assert.equal(response.status, 200);
+  const byRound = Object.fromEntries(
+    body.diagnostics.interviews.map((d) => [d.roundId, d])
+  );
+
+  assert.equal(byRound.r_none.primaryReasonCode, "INTERVIEWER_AVAILABILITY_MISSING");
+  assert.equal(byRound.r_none.confidence, "proven");
+  assert.equal(byRound.r_none.evidence.noAvailabilityCount, 1);
+
+  assert.equal(byRound.r_out.primaryReasonCode, "INTERVIEWER_AVAILABILITY_SHORTAGE");
+  assert.equal(byRound.r_out.confidence, "proven");
+  assert.equal(byRound.r_out.evidence.outsideEventCount, 1);
+
+  assert.equal(byRound.r_mixed.primaryReasonCode, "INTERVIEWER_AVAILABILITY_SHORTAGE");
+  assert.equal(byRound.r_mixed.confidence, "possible");
+  assert.equal(byRound.r_mixed.evidence.pastOnlyCount, 1);
+  assert.equal(byRound.r_mixed.evidence.conflictConsumedCount, 1);
+});
+
+test("solver execution failures (504 timeout, 502 unavailable, 502 failure) do not fabricate per-interview diagnostics", async () => {
+  // 504 SOLVER_TIMEOUT
+  global.fetch = async () => {
+    const err = new Error("Aborted");
+    err.name = "AbortError";
+    throw err;
+  };
+  let res = await request("POST", "/api/schedules/generate", {
+    token: tokenFor(1, "coordinator"),
+    body: { eventId: "5" },
+  });
+  let body = await res.json();
+  assert.equal(res.status, 504);
+  assert.equal(body.errors[0].code, "SOLVER_TIMEOUT");
+  assert.equal(body.diagnostics, undefined);
+
+  // 502 SOLVER_UNAVAILABLE
+  global.fetch = async () => {
+    throw new Error("ECONNREFUSED");
+  };
+  res = await request("POST", "/api/schedules/generate", {
+    token: tokenFor(1, "coordinator"),
+    body: { eventId: "5" },
+  });
+  body = await res.json();
+  assert.equal(res.status, 502);
+  assert.equal(body.errors[0].code, "SOLVER_UNAVAILABLE");
+  assert.equal(body.diagnostics, undefined);
+
+  // 502 SOLVER_FAILURE
+  global.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        status: "error",
+        message: "Solver failed",
+        schedule: [],
+        unscheduled: [],
+        errors: [{ code: "SOLVER_FAILURE", message: "boom" }],
+      }),
+      { status: 500, headers: { "content-type": "application/json" } }
+    );
+  res = await request("POST", "/api/schedules/generate", {
+    token: tokenFor(1, "coordinator"),
+    body: { eventId: "5" },
+  });
+  body = await res.json();
+  assert.equal(res.status, 502);
+  assert.equal(body.errors[0].code, "SOLVER_REJECTED_REQUEST");
+  assert.equal(body.diagnostics, undefined);
+});

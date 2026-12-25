@@ -231,6 +231,43 @@ class SchedulingResponseTests(unittest.TestCase):
             dumped["errors"][0]["path"],
             "candidates[0].availabilityIntervals[0]",
         )
+        self.assertIsNone(response.diagnostics)
+
+    def test_response_accepts_additive_diagnostics_object(self) -> None:
+        data = valid_response()
+        data["diagnostics"] = {
+            "summary": {
+                "totalRequested": 2,
+                "scheduledCount": 1,
+                "unscheduledCount": 1,
+                "byReason": {"SKILL_SHORTAGE": 1},
+            },
+            "interviews": [
+                {
+                    "candidateId": "cand-2",
+                    "roundId": "technical",
+                    "severity": "blocker",
+                    "confidence": "proven",
+                    "primaryReasonCode": "SKILL_SHORTAGE",
+                    "reasonCodes": ["SKILL_SHORTAGE"],
+                    "summary": "No interviewer has all required skills.",
+                    "evidence": {"qualifiedInterviewerCount": 0},
+                    "checks": [
+                        {"constraint": "interviewer_skills", "status": "failed"}
+                    ],
+                    "suggestedActions": [
+                        {"action": "Add an interviewer.", "targetArea": "rounds"}
+                    ],
+                }
+            ],
+        }
+        response = SchedulingResponse.model_validate(data)
+        dumped = response.model_dump(by_alias=True)
+        self.assertEqual(dumped["diagnostics"]["summary"]["totalRequested"], 2)
+        self.assertEqual(
+            dumped["diagnostics"]["interviews"][0]["primaryReasonCode"],
+            "SKILL_SHORTAGE",
+        )
 
 
 if __name__ == "__main__":
