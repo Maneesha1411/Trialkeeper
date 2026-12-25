@@ -3,15 +3,12 @@ import { Link } from "react-router-dom";
 import { api } from "../api/client";
 import { EmptyState, ErrorState, LoadingState } from "../components/StatusViews";
 import { useAuth } from "../context/AuthContext";
+import { formatDisplayDateFromIso } from "../utils/dateFormat";
 
 function formatShortDateTime(startIso, endIso) {
   const start = new Date(startIso);
   const end = new Date(endIso);
-  const datePart = start.toLocaleDateString(undefined, {
-    weekday: "short",
-    day: "numeric",
-    month: "short",
-  });
+  const datePart = formatDisplayDateFromIso(startIso);
   const startTime = start.toLocaleTimeString(undefined, {
     hour: "2-digit",
     minute: "2-digit",

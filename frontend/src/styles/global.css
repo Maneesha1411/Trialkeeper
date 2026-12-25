@@ -67,6 +67,13 @@ textarea:focus-visible,
   margin-bottom: var(--space-2);
 }
 
+.auth-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+
 .auth-brand {
   margin: 0;
   font-size: var(--font-size-xl);
@@ -612,6 +619,30 @@ textarea:focus-visible,
 }
 
 /* Mobile */
+@media (min-width: 769px) {
+  .shell-brand-group {
+    order: 1;
+  }
+
+  .shell-nav-group {
+    display: contents;
+  }
+
+  .shell-nav {
+    order: 2;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .shell-utility-controls {
+    order: 3;
+  }
+
+  .shell-user-actions {
+    order: 4;
+  }
+}
+
 @media (max-width: 768px) {
   .shell-header-inner {
     gap: var(--space-2);
@@ -635,7 +666,7 @@ textarea:focus-visible,
     display: block;
     position: fixed;
     inset: 0;
-    background: rgba(15, 23, 42, 0.28);
+    background: var(--color-backdrop);
     backdrop-filter: blur(1px);
     z-index: 25;
   }
@@ -733,7 +764,7 @@ textarea:focus-visible,
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(15, 23, 42, 0.42);
+  background: var(--color-modal-backdrop);
   backdrop-filter: blur(2px);
   display: flex;
   align-items: center;
@@ -788,6 +819,11 @@ textarea:focus-visible,
 
 /* FullCalendar theme integration */
 .fc {
+  --fc-page-bg-color: var(--color-surface);
+  --fc-neutral-bg-color: var(--color-surface-muted);
+  --fc-neutral-text-color: var(--color-text-muted);
+  --fc-list-event-hover-bg-color: var(--color-surface-subtle);
+  --fc-non-business-color: var(--color-surface-muted);
   --fc-border-color: var(--color-border);
   --fc-button-bg-color: var(--color-surface);
   --fc-button-border-color: var(--color-border-strong);
@@ -800,7 +836,18 @@ textarea:focus-visible,
   --fc-event-bg-color: var(--color-accent);
   --fc-event-border-color: var(--color-accent-hover);
   --fc-event-text-color: var(--color-accent-text);
+  color: var(--color-text);
   font-size: var(--font-size-sm);
+}
+
+.fc .fc-list-day-cushion {
+  background-color: var(--color-surface-muted);
+  color: var(--color-text);
+}
+
+.fc .fc-col-header-cell-cushion,
+.fc .fc-timegrid-axis-cushion {
+  color: var(--color-text-muted);
 }
 
 .fc .fc-toolbar-title {
@@ -947,7 +994,7 @@ textarea:focus-visible,
 }
 
 .tab-btn:hover {
-  background: rgba(255, 255, 255, 0.65);
+  background: var(--color-tab-hover);
   color: var(--color-text);
 }
 
@@ -1060,7 +1107,8 @@ textarea:focus-visible,
   position: relative;
 }
 
-.notif-bell-btn {
+.notif-bell-btn,
+.theme-toggle-btn {
   position: relative;
   display: inline-flex;
   align-items: center;
@@ -1077,7 +1125,8 @@ textarea:focus-visible,
     border-color var(--transition-fast);
 }
 
-.notif-bell-btn:hover {
+.notif-bell-btn:hover,
+.theme-toggle-btn:hover {
   background: var(--color-surface-muted);
 }
 
@@ -1178,7 +1227,7 @@ textarea:focus-visible,
 }
 
 .notif-item.unread:hover {
-  background: #e4eafe;
+  background: var(--color-accent-soft-hover);
 }
 
 .notif-item-header {
@@ -1617,11 +1666,6 @@ textarea:focus-visible,
 }
 
 /* Event Detail Responsive Width Refinement */
-.shell-main:has(.event-detail-page) {
-  max-width: 75rem;
-  padding: var(--space-6) var(--space-6);
-}
-
 .event-detail-page {
   width: 100%;
   min-width: 0;
@@ -1638,17 +1682,7 @@ textarea:focus-visible,
   min-width: 13.5rem;
 }
 
-@media (max-width: 1024px) {
-  .shell-main:has(.event-detail-page) {
-    padding: var(--space-5) var(--space-5);
-  }
-}
-
 @media (max-width: 640px) {
-  .shell-main:has(.event-detail-page) {
-    padding: var(--space-4) var(--space-3);
-  }
-
   .event-detail-page .assignment-room-control {
     width: 100%;
   }
@@ -1674,18 +1708,28 @@ textarea:focus-visible,
 }
 
 @media (max-width: 640px) {
+  .notif-wrapper {
+    position: static;
+  }
+
+  .notif-dropdown {
+    left: 12px;
+    right: 12px;
+    top: calc(100% + 1px);
+    width: auto;
+    max-width: none;
+  }
+
   .filter-pills {
     max-width: 100%;
-    overflow-x: auto;
-    flex-wrap: nowrap;
-    scrollbar-width: thin;
+    flex-wrap: wrap;
   }
 
   .filter-pill {
     white-space: nowrap;
     flex-shrink: 0;
-    min-height: 2.75rem;
-    padding: var(--space-2) var(--space-3);
+    min-height: 2.5rem;
+    padding: var(--space-1) var(--space-3);
   }
 
   .fc .fc-header-toolbar {

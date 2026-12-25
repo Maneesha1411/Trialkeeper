@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../api/client";
 import { EmptyState, ErrorState, LoadingState } from "../components/StatusViews";
+import { formatDisplayDateRange } from "../utils/dateFormat";
 
 function getTodayYmd() {
   const now = new Date();
@@ -174,7 +175,8 @@ export function CandidateEventsPage() {
                         <span className="meta-pill">{phaseLabel}</span>
                       </div>
                       <p className="event-meta">
-                        {ev.startDate} to {ev.endDate} &middot; {ev.timeZone}
+                        {formatDisplayDateRange(ev.startDate, ev.endDate)} &middot;{" "}
+                        {ev.timeZone}
                       </p>
                     </div>
                     <Link

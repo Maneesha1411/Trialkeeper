@@ -2,7 +2,6 @@ import { useCallback } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../api/client";
 import { AvailabilityCalendar } from "../components/AvailabilityCalendar";
-import { getBrowserTimeZone } from "../utils/timezone";
 
 export default function AvailabilityPage() {
   const loadSlots = useCallback(() => api.getAvailability(), []);
@@ -11,7 +10,6 @@ export default function AvailabilityPage() {
     []
   );
   const deleteSlot = useCallback((id) => api.deleteAvailability(id), []);
-  const localTimeZone = getBrowserTimeZone();
 
   return (
     <div>
@@ -20,9 +18,6 @@ export default function AvailabilityPage() {
           <div>
             <div className="event-hero-title-group">
               <h1 className="event-hero-title">Availability</h1>
-              <span className="meta-pill room-badge-assigned">
-                {localTimeZone}
-              </span>
             </div>
             <p
               className="page-description"
