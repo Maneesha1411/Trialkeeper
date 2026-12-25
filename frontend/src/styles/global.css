@@ -67,6 +67,13 @@ textarea:focus-visible,
   margin-bottom: var(--space-2);
 }
 
+.auth-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+
 .auth-brand {
   margin: 0;
   font-size: var(--font-size-xl);
@@ -659,7 +666,7 @@ textarea:focus-visible,
     display: block;
     position: fixed;
     inset: 0;
-    background: rgba(15, 23, 42, 0.28);
+    background: var(--color-backdrop);
     backdrop-filter: blur(1px);
     z-index: 25;
   }
@@ -757,7 +764,7 @@ textarea:focus-visible,
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(15, 23, 42, 0.42);
+  background: var(--color-modal-backdrop);
   backdrop-filter: blur(2px);
   display: flex;
   align-items: center;
@@ -812,6 +819,11 @@ textarea:focus-visible,
 
 /* FullCalendar theme integration */
 .fc {
+  --fc-page-bg-color: var(--color-surface);
+  --fc-neutral-bg-color: var(--color-surface-muted);
+  --fc-neutral-text-color: var(--color-text-muted);
+  --fc-list-event-hover-bg-color: var(--color-surface-subtle);
+  --fc-non-business-color: var(--color-surface-muted);
   --fc-border-color: var(--color-border);
   --fc-button-bg-color: var(--color-surface);
   --fc-button-border-color: var(--color-border-strong);
@@ -824,7 +836,18 @@ textarea:focus-visible,
   --fc-event-bg-color: var(--color-accent);
   --fc-event-border-color: var(--color-accent-hover);
   --fc-event-text-color: var(--color-accent-text);
+  color: var(--color-text);
   font-size: var(--font-size-sm);
+}
+
+.fc .fc-list-day-cushion {
+  background-color: var(--color-surface-muted);
+  color: var(--color-text);
+}
+
+.fc .fc-col-header-cell-cushion,
+.fc .fc-timegrid-axis-cushion {
+  color: var(--color-text-muted);
 }
 
 .fc .fc-toolbar-title {
@@ -971,7 +994,7 @@ textarea:focus-visible,
 }
 
 .tab-btn:hover {
-  background: rgba(255, 255, 255, 0.65);
+  background: var(--color-tab-hover);
   color: var(--color-text);
 }
 
@@ -1084,7 +1107,8 @@ textarea:focus-visible,
   position: relative;
 }
 
-.notif-bell-btn {
+.notif-bell-btn,
+.theme-toggle-btn {
   position: relative;
   display: inline-flex;
   align-items: center;
@@ -1101,7 +1125,8 @@ textarea:focus-visible,
     border-color var(--transition-fast);
 }
 
-.notif-bell-btn:hover {
+.notif-bell-btn:hover,
+.theme-toggle-btn:hover {
   background: var(--color-surface-muted);
 }
 
@@ -1202,7 +1227,7 @@ textarea:focus-visible,
 }
 
 .notif-item.unread:hover {
-  background: #e4eafe;
+  background: var(--color-accent-soft-hover);
 }
 
 .notif-item-header {

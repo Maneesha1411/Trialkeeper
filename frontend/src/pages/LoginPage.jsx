@@ -1,6 +1,7 @@
 import { useId, useState } from "react";
 import { Link, Navigate, useLocation, useNavigate } from "react-router-dom";
 import { USE_MOCKS } from "../api/client";
+import { ThemeToggle } from "../components/ThemeToggle";
 import { getHomePathForRole, useAuth } from "../context/AuthContext";
 
 const DEMO_ACCOUNTS = [
@@ -71,7 +72,10 @@ export function LoginPage() {
       <div className="auth-card">
         <div className="auth-header">
           <h1 className="auth-brand">TrialKeeper</h1>
-          {USE_MOCKS && <span className="demo-badge">Demo mode</span>}
+          <div className="auth-header-actions">
+            {USE_MOCKS && <span className="demo-badge">Demo mode</span>}
+            <ThemeToggle />
+          </div>
         </div>
         <p className="auth-subtitle">Sign in to your account to continue.</p>
 

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { NavLink, Outlet } from "react-router-dom";
 import { api, USE_MOCKS } from "../api/client";
 import { useAuth } from "../context/AuthContext";
+import { ThemeToggle } from "./ThemeToggle";
 
 function getUserInitials(name) {
   if (!name || typeof name !== "string") return "?";
@@ -223,6 +224,7 @@ export function AppShell({ roleLabel, navItems }) {
           </div>
 
           <div className="shell-utility-controls">
+            <ThemeToggle />
             <div className="notif-wrapper" ref={notifRef}>
               <button
                 ref={bellButtonRef}

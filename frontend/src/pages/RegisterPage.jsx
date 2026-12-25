@@ -1,6 +1,7 @@
 import { useId, useState } from "react";
 import { Link, Navigate, useNavigate } from "react-router-dom";
 import { USE_MOCKS } from "../api/client";
+import { ThemeToggle } from "../components/ThemeToggle";
 import { getHomePathForRole, useAuth } from "../context/AuthContext";
 
 export function RegisterPage() {
@@ -59,7 +60,10 @@ export function RegisterPage() {
       <div className="auth-card">
         <div className="auth-header">
           <h1 className="auth-brand">Create an account</h1>
-          {USE_MOCKS && <span className="demo-badge">Demo mode</span>}
+          <div className="auth-header-actions">
+            {USE_MOCKS && <span className="demo-badge">Demo mode</span>}
+            <ThemeToggle />
+          </div>
         </div>
         <p className="auth-subtitle">
           Register as a candidate or interviewer on TrialKeeper.
