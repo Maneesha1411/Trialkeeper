@@ -3,6 +3,7 @@ import { Link, useParams } from "react-router-dom";
 import { api, USE_MOCKS } from "../api/client";
 import { AlertBanner } from "../components/AlertBanner";
 import { ConfirmModal } from "../components/ConfirmModal";
+import { ScheduleDiagnosticsPanel } from "../components/ScheduleDiagnosticsPanel";
 import { EmptyState, ErrorState, LoadingState } from "../components/StatusViews";
 import {
   formatDisplayDateFromIso,
@@ -823,7 +824,11 @@ export function EventDetailPage() {
       ) {
         return;
       }
-      setScheduleResult(persistedRes.schedule);
+      setScheduleResult({
+        ...persistedRes.schedule,
+        diagnostics:
+          persistedRes.schedule?.diagnostics ?? result?.diagnostics ?? null,
+      });
       if (historyResult && Array.isArray(historyResult.schedules)) {
         setScheduleHistory(historyResult.schedules);
       }
@@ -2557,30 +2562,15 @@ export function EventDetailPage() {
 
               {(scheduleResult.unscheduled?.length || 0) > 0 && (
                 <div style={{ marginTop: "var(--space-6)" }}>
-                  <h3 className="card-title">Unscheduled interviews</h3>
-                  <div className="config-list">
-                    {scheduleResult.unscheduled.map((item, idx) => {
-                      const candName =
-                        candidateNameById.get(String(item.candidateId)) ||
-                        `Candidate #${item.candidateId}`;
-                      return (
-                        <div
-                          key={`${item.candidateId}-${item.roundId}-${idx}`}
-                          className="config-row"
-                        >
-                          <div>
-                            <strong>
-                              {candName} &middot; {item.roundId}
-                            </strong>
-                            <p className="event-meta">{item.message}</p>
-                          </div>
-                          <span className="status-badge status-badge-missing">
-                            {item.reasonCode}
-                          </span>
-                        </div>
-                      );
-                    })}
-                  </div>
+                  <ScheduleDiagnosticsPanel
+                    scheduleResult={scheduleResult}
+                    candidateNameById={candidateNameById}
+                    onSelectTab={(tabKey) => {
+                      setActiveTab(tabKey);
+                      clearActionError();
+                      clearActionSuccess();
+                    }}
+                  />
                 </div>
               )}
             </div>

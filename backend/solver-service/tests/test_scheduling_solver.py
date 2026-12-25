@@ -1,6 +1,9 @@
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest import mock
 from zoneinfo import ZoneInfo
+
+from ortools.sat.python import cp_model
 
 from app.schemas.scheduling import SchedulingRequest, ScheduleStatus
 from app.services.scheduling_solver import generate_schedule
@@ -425,6 +428,327 @@ class SchedulingSolverTests(unittest.TestCase):
                         left.end_time <= right.start_time
                         or right.end_time <= left.start_time
                     )
+
+
+class ScheduleDiagnosticsTests(unittest.TestCase):
+    def _base_request(self, **overrides) -> dict:
+        data = {
+            "eventId": "evt-diag",
+            "timeZone": "Asia/Kolkata",
+            "dateRange": {"startDate": "2026-11-01", "endDate": "2026-11-01"},
+            "workingHours": [
+                {
+                    "dayOfWeek": "SUNDAY",
+                    "startTime": "09:00:00",
+                    "endTime": "12:00:00",
+                }
+            ],
+            "bufferMinutes": {"candidate": 0, "interviewer": 0},
+            "rounds": [round_input("technical", 1)],
+            "candidates": [candidate_input("cand-1", [interval(9, 0, 12, 0)])],
+            "interviewers": [
+                interviewer_input("int-1", availability=[interval(9, 0, 12, 0)])
+            ],
+            "rooms": [],
+        }
+        data.update(overrides)
+        return data
+
+    def test_all_success_diagnostics_summary_and_optional_rooms(self) -> None:
+        response = generate_schedule(
+            SchedulingRequest.model_validate(self._base_request())
+        )
+        self.assertEqual(response.status, ScheduleStatus.SUCCESS)
+        self.assertIsNone(response.schedule[0].room_id)
+        self.assertIsNotNone(response.diagnostics)
+        self.assertEqual(response.diagnostics.summary.total_requested, 1)
+        self.assertEqual(response.diagnostics.summary.scheduled_count, 1)
+        self.assertEqual(response.diagnostics.summary.unscheduled_count, 0)
+        self.assertEqual(response.diagnostics.interviews, [])
+
+    def test_skill_shortage_is_proven_with_missing_skills(self) -> None:
+        req = self._base_request(
+            rounds=[round_input("sys", 1, skills=["rust", "distributed"])],
+            interviewers=[
+                interviewer_input(
+                    "int-1", skills=["rust"], availability=[interval(9, 0, 12, 0)]
+                )
+            ],
+        )
+        response = generate_schedule(SchedulingRequest.model_validate(req))
+        self.assertEqual(response.status, ScheduleStatus.UNSCHEDULABLE)
+        diag = response.diagnostics.interviews[0]
+        self.assertEqual(diag.primary_reason_code, "SKILL_SHORTAGE")
+        self.assertEqual(diag.confidence.value, "proven")
+        self.assertEqual(diag.evidence["qualifiedInterviewerCount"], 0)
+        self.assertEqual(diag.evidence["missingSkills"], ["distributed"])
+
+    def test_working_hours_missing_on_event_day(self) -> None:
+        req = self._base_request(
+            workingHours=[
+                {
+                    "dayOfWeek": "MONDAY",
+                    "startTime": "09:00:00",
+                    "endTime": "12:00:00",
+                }
+            ]
+        )
+        response = generate_schedule(SchedulingRequest.model_validate(req))
+        diag = response.diagnostics.interviews[0]
+        self.assertEqual(diag.primary_reason_code, "WORKING_HOURS_MISSING")
+        self.assertEqual(diag.confidence.value, "proven")
+
+    def test_working_hours_too_short_for_duration(self) -> None:
+        req = self._base_request(
+            workingHours=[
+                {
+                    "dayOfWeek": "SUNDAY",
+                    "startTime": "09:00:00",
+                    "endTime": "09:25:00",
+                }
+            ],
+            rounds=[round_input("technical", 1)],
+        )
+        response = generate_schedule(SchedulingRequest.model_validate(req))
+        diag = response.diagnostics.interviews[0]
+        self.assertEqual(diag.primary_reason_code, "WORKING_HOURS_TOO_SHORT")
+        self.assertEqual(diag.confidence.value, "proven")
+
+    def test_candidate_availability_conflict_outside_working_hours(self) -> None:
+        req = self._base_request(
+            candidates=[candidate_input("cand-1", [interval(13, 0, 15, 0)])]
+        )
+        response = generate_schedule(SchedulingRequest.model_validate(req))
+        diag = response.diagnostics.interviews[0]
+        self.assertEqual(diag.primary_reason_code, "CANDIDATE_AVAILABILITY_CONFLICT")
+        self.assertEqual(diag.confidence.value, "proven")
+
+    def test_interviewer_availability_shortage_outside_working_hours(self) -> None:
+        req = self._base_request(
+            interviewers=[
+                interviewer_input("int-1", availability=[interval(13, 0, 15, 0)])
+            ]
+        )
+        response = generate_schedule(SchedulingRequest.model_validate(req))
+        diag = response.diagnostics.interviews[0]
+        self.assertEqual(diag.primary_reason_code, "INTERVIEWER_AVAILABILITY_SHORTAGE")
+        self.assertEqual(diag.confidence.value, "proven")
+
+    def test_no_common_time_slot_between_candidate_and_interviewer(self) -> None:
+        req = self._base_request(
+            candidates=[candidate_input("cand-1", [interval(9, 0, 10, 0)])],
+            interviewers=[
+                interviewer_input("int-1", availability=[interval(10, 0, 11, 0)])
+            ],
+        )
+        response = generate_schedule(SchedulingRequest.model_validate(req))
+        diag = response.diagnostics.interviews[0]
+        self.assertEqual(diag.primary_reason_code, "NO_COMMON_TIME_SLOT")
+        self.assertEqual(diag.confidence.value, "proven")
+
+    def test_breaks_eliminate_overlapping_slots(self) -> None:
+        req = self._base_request(
+            candidates=[
+                {
+                    "candidateId": "cand-1",
+                    "availabilityIntervals": [interval(9, 0, 10, 0)],
+                    "breaks": [interval(9, 15, 9, 45)],
+                }
+            ],
+            interviewers=[
+                interviewer_input("int-1", availability=[interval(9, 0, 10, 0)])
+            ],
+            rounds=[round_input("technical", 1)],
+        )
+        response = generate_schedule(SchedulingRequest.model_validate(req))
+        diag = response.diagnostics.interviews[0]
+        self.assertEqual(diag.primary_reason_code, "DURATION_OR_BREAK_CONFLICT")
+        self.assertEqual(diag.confidence.value, "proven")
+
+    def test_room_booking_conflict_blocks_all_slots(self) -> None:
+        req = self._base_request(
+            candidates=[candidate_input("cand-1", [interval(9, 0, 10, 0)])],
+            interviewers=[
+                interviewer_input("int-1", availability=[interval(9, 0, 10, 0)])
+            ],
+            rooms=[{"roomId": "room-1", "busyIntervals": [interval(9, 0, 10, 0)]}],
+        )
+        response = generate_schedule(SchedulingRequest.model_validate(req))
+        diag = response.diagnostics.interviews[0]
+        self.assertEqual(diag.primary_reason_code, "ROOM_BOOKING_CONFLICT")
+        self.assertEqual(diag.confidence.value, "proven")
+
+    def test_interviewer_capacity_shortage_contention(self) -> None:
+        req = self._base_request(
+            workingHours=[
+                {
+                    "dayOfWeek": "SUNDAY",
+                    "startTime": "09:00:00",
+                    "endTime": "09:30:00",
+                }
+            ],
+            candidates=[
+                candidate_input("cand-1", [interval(9, 0, 9, 30)]),
+                candidate_input("cand-2", [interval(9, 0, 9, 30)]),
+            ],
+            interviewers=[
+                interviewer_input("int-1", availability=[interval(9, 0, 9, 30)])
+            ],
+        )
+        response = generate_schedule(SchedulingRequest.model_validate(req))
+        self.assertEqual(response.status, ScheduleStatus.PARTIAL)
+        self.assertEqual(len(response.schedule), 1)
+        self.assertEqual(len(response.unscheduled), 1)
+        diag = response.diagnostics.interviews[0]
+        self.assertEqual(diag.primary_reason_code, "INTERVIEWER_CAPACITY_SHORTAGE")
+        self.assertEqual(diag.confidence.value, "contributing")
+
+    def test_room_capacity_shortage_contention(self) -> None:
+        req = self._base_request(
+            workingHours=[
+                {
+                    "dayOfWeek": "SUNDAY",
+                    "startTime": "09:00:00",
+                    "endTime": "09:30:00",
+                }
+            ],
+            candidates=[
+                candidate_input("cand-1", [interval(9, 0, 9, 30)]),
+                candidate_input("cand-2", [interval(9, 0, 9, 30)]),
+            ],
+            interviewers=[
+                interviewer_input("int-1", availability=[interval(9, 0, 9, 30)]),
+                interviewer_input("int-2", availability=[interval(9, 0, 9, 30)]),
+            ],
+            rooms=[{"roomId": "room-1", "busyIntervals": []}],
+        )
+        response = generate_schedule(SchedulingRequest.model_validate(req))
+        self.assertEqual(response.status, ScheduleStatus.PARTIAL)
+        diag = response.diagnostics.interviews[0]
+        self.assertEqual(diag.primary_reason_code, "ROOM_CAPACITY_SHORTAGE")
+        self.assertEqual(diag.confidence.value, "contributing")
+
+    def test_candidate_round_order_or_buffer_contention(self) -> None:
+        req = self._base_request(
+            workingHours=[
+                {
+                    "dayOfWeek": "SUNDAY",
+                    "startTime": "09:00:00",
+                    "endTime": "10:00:00",
+                }
+            ],
+            bufferMinutes={"candidate": 15, "interviewer": 0},
+            rounds=[
+                round_input("r1", 1),
+                round_input("r2", 2),
+            ],
+            candidates=[candidate_input("cand-1", [interval(9, 0, 10, 0)])],
+            interviewers=[
+                interviewer_input("int-1", availability=[interval(9, 0, 10, 0)]),
+                interviewer_input("int-2", availability=[interval(9, 0, 10, 0)]),
+            ],
+        )
+        response = generate_schedule(SchedulingRequest.model_validate(req))
+        self.assertEqual(response.status, ScheduleStatus.PARTIAL)
+        diag = response.diagnostics.interviews[0]
+        self.assertIn("CANDIDATE_ROUND_ORDER_OR_BUFFER", diag.reason_codes)
+
+    def test_solver_unknown_status_returns_execution_diagnostic_only(self) -> None:
+        req = SchedulingRequest.model_validate(self._base_request())
+        with mock.patch(
+            "app.services.scheduling_solver._solve_model",
+            return_value=(cp_model.UNKNOWN, []),
+        ):
+            response = generate_schedule(req)
+        self.assertEqual(response.status, ScheduleStatus.ERROR)
+        self.assertIsNotNone(response.diagnostics)
+        self.assertEqual(response.diagnostics.interviews, [])
+        self.assertIsNotNone(response.diagnostics.execution)
+        self.assertEqual(response.diagnostics.execution.category, "solver_no_solution")
+        self.assertEqual(response.diagnostics.execution.solver_status, "UNKNOWN")
+
+    def test_solver_infeasible_and_model_invalid_execution_diagnostics(self) -> None:
+        req = SchedulingRequest.model_validate(self._base_request())
+        for status, expected_name in (
+            (cp_model.INFEASIBLE, "INFEASIBLE"),
+            (cp_model.MODEL_INVALID, "MODEL_INVALID"),
+        ):
+            with mock.patch(
+                "app.services.scheduling_solver._solve_model",
+                return_value=(status, []),
+            ):
+                response = generate_schedule(req)
+            self.assertEqual(response.status, ScheduleStatus.ERROR)
+            self.assertEqual(response.diagnostics.interviews, [])
+            self.assertEqual(response.diagnostics.execution.solver_status, expected_name)
+
+    def test_feasible_status_uses_warning_severity_and_possible_confidence(self) -> None:
+        req = SchedulingRequest.model_validate(
+            self._base_request(
+                workingHours=[
+                    {"dayOfWeek": "SUNDAY", "startTime": "09:00:00", "endTime": "09:30:00"}
+                ],
+                candidates=[
+                    candidate_input("cand-1", [interval(9, 0, 9, 30)]),
+                    candidate_input("cand-2", [interval(9, 0, 9, 30)]),
+                ],
+                interviewers=[
+                    interviewer_input("int-1", availability=[interval(9, 0, 9, 30)])
+                ],
+            )
+        )
+        selected_one = [
+            {
+                "candidate_id": "cand-1",
+                "round_id": "technical",
+                "round_order": 1,
+                "interviewer_id": "int-1",
+                "room_id": None,
+                "start": datetime(2026, 11, 1, 3, 30, tzinfo=timezone.utc),
+                "end": datetime(2026, 11, 1, 4, 0, tzinfo=timezone.utc),
+            }
+        ]
+        with mock.patch(
+            "app.services.scheduling_solver._solve_model",
+            return_value=(cp_model.FEASIBLE, selected_one),
+        ):
+            response = generate_schedule(req)
+        diag = response.diagnostics.interviews[0]
+        self.assertEqual(diag.severity.value, "warning")
+        self.assertEqual(diag.confidence.value, "possible")
+        self.assertEqual(diag.evidence["solverStatus"], "FEASIBLE")
+
+    def test_multi_resource_contention_and_global_fallback(self) -> None:
+        req = SchedulingRequest.model_validate(
+            self._base_request(
+                workingHours=[
+                    {"dayOfWeek": "SUNDAY", "startTime": "09:00:00", "endTime": "09:30:00"}
+                ],
+                candidates=[
+                    candidate_input("cand-1", [interval(9, 0, 9, 30)]),
+                    candidate_input("cand-2", [interval(9, 0, 9, 30)]),
+                ],
+                interviewers=[
+                    interviewer_input("int-1", availability=[interval(9, 0, 9, 30)])
+                ],
+                rooms=[{"roomId": "room-1", "busyIntervals": []}],
+            )
+        )
+        response = generate_schedule(req)
+        diag = response.diagnostics.interviews[0]
+        self.assertEqual(diag.confidence.value, "possible")
+        self.assertIn("INTERVIEWER_CAPACITY_SHORTAGE", diag.reason_codes)
+        self.assertIn("ROOM_CAPACITY_SHORTAGE", diag.reason_codes)
+
+        # Fallback GLOBAL_RESOURCE_CONTENTION when solver returns FEASIBLE with empty selection
+        with mock.patch(
+            "app.services.scheduling_solver._solve_model",
+            return_value=(cp_model.FEASIBLE, []),
+        ):
+            fallback_res = generate_schedule(req)
+        fallback_diag = fallback_res.diagnostics.interviews[0]
+        self.assertEqual(fallback_diag.primary_reason_code, "GLOBAL_RESOURCE_CONTENTION")
+        self.assertEqual(fallback_diag.confidence.value, "possible")
 
 
 if __name__ == "__main__":

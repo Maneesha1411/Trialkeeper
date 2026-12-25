@@ -94,6 +94,12 @@ const loadSchedulingContext = async (pool, eventId, coordinatorId, { now } = {})
       ),
       pool.query(
         `SELECT u.id AS candidate_id,
+                EXISTS (
+                  SELECT 1
+                  FROM event_candidate_availability any_a
+                  WHERE any_a.event_id = ec.event_id
+                    AND any_a.candidate_id = ec.candidate_id
+                ) AS has_any_availability,
                 CASE WHEN a.id IS NULL THEN NULL
                      ELSE GREATEST(a.start_time, $2::timestamptz) END AS start_time,
                 CASE WHEN a.id IS NULL THEN NULL
@@ -112,12 +118,19 @@ const loadSchedulingContext = async (pool, eventId, coordinatorId, { now } = {})
         [eventId, event.range_start, event.range_end]
       ),
       pool.query(
-        `SELECT DISTINCT u.id AS interviewer_id, u.name AS interviewer_name, u.skill_tags
+        `SELECT DISTINCT u.id AS interviewer_id, u.name AS interviewer_name, u.skill_tags,
+                (a.id IS NOT NULL) AS has_event_availability,
+                EXISTS (
+                  SELECT 1
+                  FROM interviewer_availability any_a
+                  WHERE any_a.interviewer_id = u.id
+                ) AS has_any_availability
          FROM users u
-         JOIN interviewer_availability a ON a.interviewer_id = u.id
+         LEFT JOIN interviewer_availability a
+           ON a.interviewer_id = u.id
+          AND a.start_time < $2
+          AND a.end_time > $1
          WHERE u.role = 'interviewer'
-           AND a.start_time < $2
-           AND a.end_time > $1
          ORDER BY u.id`,
         [event.range_start, event.range_end]
       ),
@@ -144,11 +157,14 @@ const loadSchedulingContext = async (pool, eventId, coordinatorId, { now } = {})
       ),
     ]);
 
+  const hasEventInterviewerAvailability = interviewersResult.rows.some(
+    (row) => row.has_event_availability !== false
+  );
   const requiredData = [
     [hoursResult.rows.length > 0, "Event working hours are not configured.", "workingHours"],
     [roundsResult.rows.length > 0, "Event interview rounds are not configured.", "rounds"],
     [candidatesResult.rows.length > 0, "No candidates are enrolled in this event.", "candidates"],
-    [interviewersResult.rows.length > 0, "No interviewers have availability during this event.", "interviewers"],
+    [hasEventInterviewerAvailability, "No interviewers have availability during this event.", "interviewers"],
   ];
   for (const [available, message, path] of requiredData) {
     if (!available) {
@@ -191,7 +207,13 @@ const loadSchedulingContext = async (pool, eventId, coordinatorId, { now } = {})
   for (const row of candidatesResult.rows) {
     const id = String(row.candidate_id);
     if (!candidatesById.has(id)) {
-      candidatesById.set(id, { candidateId: id, availabilityIntervals: [] });
+      candidatesById.set(id, {
+        candidateId: id,
+        hasAnyAvailability: Boolean(row.has_any_availability),
+        availabilityIntervals: [],
+      });
+    } else if (row.has_any_availability) {
+      candidatesById.get(id).hasAnyAvailability = true;
     }
     const rawStart = row.start_time_exact ?? row.start_time;
     const rawEnd = row.end_time_exact ?? row.end_time;
@@ -208,13 +230,22 @@ const loadSchedulingContext = async (pool, eventId, coordinatorId, { now } = {})
   const allCandidates = [...candidatesById.values()];
   const eligibleCandidates = [];
   const excludedCandidates = [];
+  const candidateDiagnosticsById = new Map();
 
   for (const candidate of allCandidates) {
+    const rawIntervals = [...candidate.availabilityIntervals];
+    const futureRawIntervals = clipIntervals(
+      rawIntervals,
+      effectiveStartIso,
+      rangeEndIso
+    );
+    const candidateConflicts = conflictsByCandidate.get(candidate.candidateId) || [];
+
     // Subtract bookings/holds (including buffers) BEFORE clipping to future
     // so post-booking buffers that cross `now` are preserved accurately.
     const freeIntervals = subtractIntervals(
-      candidate.availabilityIntervals,
-      conflictsByCandidate.get(candidate.candidateId) || [],
+      rawIntervals,
+      candidateConflicts,
       Number(event.candidate_buffer_minutes)
     );
     candidate.availabilityIntervals = clipIntervals(
@@ -224,8 +255,31 @@ const loadSchedulingContext = async (pool, eventId, coordinatorId, { now } = {})
     );
     candidate.breaks = [];
 
+    const futureWithoutConflicts = subtractIntervals(
+      futureRawIntervals,
+      candidateConflicts,
+      Number(event.candidate_buffer_minutes)
+    );
+    const conflictEliminatedFuture =
+      futureRawIntervals.length > 0 &&
+      candidateConflicts.length > 0 &&
+      futureWithoutConflicts.length === 0;
+
+    candidateDiagnosticsById.set(candidate.candidateId, {
+      hasAnyAvailability:
+        Boolean(candidate.hasAnyAvailability) || rawIntervals.length > 0,
+      rawIntervalCount: rawIntervals.length,
+      futureRawIntervalCount: futureRawIntervals.length,
+      conflictIntervalCount: candidateConflicts.length,
+      conflictEliminatedFuture,
+    });
+
     if (candidate.availabilityIntervals.length > 0) {
-      eligibleCandidates.push(candidate);
+      eligibleCandidates.push({
+        candidateId: candidate.candidateId,
+        availabilityIntervals: candidate.availabilityIntervals,
+        breaks: candidate.breaks,
+      });
     } else {
       excludedCandidates.push({ candidateId: candidate.candidateId });
     }
@@ -264,22 +318,56 @@ const loadSchedulingContext = async (pool, eventId, coordinatorId, { now } = {})
     ]);
   }
 
+  const interviewerDiagnosticsPool = [];
   const eligibleInterviewers = interviewersResult.rows
     .map((row) => {
       const id = String(row.interviewer_id);
+      const rawIntervals = availabilityByInterviewer.get(id) || [];
+      const ivConflicts = conflictsByInterviewer.get(id) || [];
+      const futureRawIntervals = clipIntervals(
+        rawIntervals,
+        effectiveStartIso,
+        rangeEndIso
+      );
       const freeIntervals = subtractIntervals(
-        availabilityByInterviewer.get(id) || [],
-        conflictsByInterviewer.get(id) || [],
+        rawIntervals,
+        ivConflicts,
         Number(event.interviewer_buffer_minutes)
       );
+      const futureFreeIntervals = clipIntervals(
+        freeIntervals,
+        effectiveStartIso,
+        rangeEndIso
+      );
+      const futureWithoutConflicts = subtractIntervals(
+        futureRawIntervals,
+        ivConflicts,
+        Number(event.interviewer_buffer_minutes)
+      );
+      const conflictEliminatedFuture =
+        futureRawIntervals.length > 0 &&
+        ivConflicts.length > 0 &&
+        futureWithoutConflicts.length === 0;
+      const skills = normalizedSkills(row.skill_tags || [], "interviewers.skills");
+      interviewerDiagnosticsPool.push({
+        interviewerId: id,
+        skills,
+        hasAnyAvailability:
+          Boolean(row.has_any_availability) || rawIntervals.length > 0,
+        hasEventAvailability:
+          row.has_event_availability !== undefined
+            ? Boolean(row.has_event_availability)
+            : rawIntervals.length > 0,
+        rawIntervalCount: rawIntervals.length,
+        futureRawIntervalCount: futureRawIntervals.length,
+        futureFreeIntervalCount: futureFreeIntervals.length,
+        conflictIntervalCount: ivConflicts.length,
+        conflictEliminatedFuture,
+      });
       return {
         interviewerId: id,
-        skills: normalizedSkills(row.skill_tags || [], "interviewers.skills"),
-        availabilityIntervals: clipIntervals(
-          freeIntervals,
-          effectiveStartIso,
-          rangeEndIso
-        ),
+        skills,
+        availabilityIntervals: futureFreeIntervals,
         breaks: [],
       };
     })
@@ -339,6 +427,8 @@ const loadSchedulingContext = async (pool, eventId, coordinatorId, { now } = {})
     excludedCandidates,
     eligibleInterviewers,
     interviewerNamesById,
+    candidateDiagnosticsById,
+    interviewerDiagnosticsPool,
   };
 };
 
