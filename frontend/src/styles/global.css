@@ -1708,6 +1708,18 @@ textarea:focus-visible,
 }
 
 @media (max-width: 640px) {
+  .notif-wrapper {
+    position: static;
+  }
+
+  .notif-dropdown {
+    left: 12px;
+    right: 12px;
+    top: calc(100% + 1px);
+    width: auto;
+    max-width: none;
+  }
+
   .filter-pills {
     max-width: 100%;
     flex-wrap: wrap;

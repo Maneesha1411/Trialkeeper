@@ -98,3 +98,21 @@ export function formatDisplayDateFromIso(
     return formatDisplayDate(String(isoString).slice(0, 10));
   }
 }
+
+/**
+ * Formats an ISO timestamp as "24 Dec 2026, 1:30 PM" in the browser's local timezone.
+ */
+export function formatDisplayDateTime(isoString) {
+  if (!isoString) return "";
+  const date = new Date(isoString);
+  if (Number.isNaN(date.getTime())) return String(isoString);
+  const datePart = formatDisplayDateFromIso(isoString, undefined, {
+    includeWeekday: false,
+  });
+  const timePart = new Intl.DateTimeFormat("en-US", {
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+  }).format(date);
+  return `${datePart}, ${timePart}`;
+}

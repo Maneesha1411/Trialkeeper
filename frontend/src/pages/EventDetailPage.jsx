@@ -7,6 +7,7 @@ import { EmptyState, ErrorState, LoadingState } from "../components/StatusViews"
 import {
   formatDisplayDateFromIso,
   formatDisplayDateRange,
+  formatDisplayDateTime,
 } from "../utils/dateFormat";
 
 const DAYS_ORDER = [
@@ -2606,8 +2607,8 @@ export function EventDetailPage() {
                         </strong>
                         <p className="event-meta">
                           Solver: {item.solverStatus}
-                          {item.createdAt ? ` · Created ${new Date(item.createdAt).toLocaleString()}` : ""}
-                          {item.publishedAt ? ` · Published ${new Date(item.publishedAt).toLocaleString()}` : ""}
+                          {item.createdAt ? ` · Created ${formatDisplayDateTime(item.createdAt)}` : ""}
+                          {item.publishedAt ? ` · Published ${formatDisplayDateTime(item.publishedAt)}` : ""}
                         </p>
                       </div>
                       <button

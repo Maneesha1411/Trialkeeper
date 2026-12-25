@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { NavLink, Outlet } from "react-router-dom";
 import { api, USE_MOCKS } from "../api/client";
 import { useAuth } from "../context/AuthContext";
+import { formatDisplayDateTime } from "../utils/dateFormat";
 import { ThemeToggle } from "./ThemeToggle";
 
 function getUserInitials(name) {
@@ -310,7 +311,7 @@ export function AppShell({ roleLabel, navItems }) {
                           </span>
                           <span className="notif-item-msg">{n.message}</span>
                           <span className="notif-item-time">
-                            {new Date(n.createdAt).toLocaleString()}
+                            {formatDisplayDateTime(n.createdAt)}
                           </span>
                         </button>
                       ))}

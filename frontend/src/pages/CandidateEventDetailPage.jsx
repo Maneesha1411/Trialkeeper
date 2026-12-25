@@ -634,21 +634,13 @@ export default function CandidateEventDetailPage() {
               </span>
             </div>
 
-            {isEventEnded ? (
+            {isEventEnded && (
               <div
                 className="warning-inline"
                 style={{ marginTop: "var(--space-3)" }}
               >
                 This event has ended.
               </div>
-            ) : (
-              <p
-                className="page-description"
-                style={{ marginTop: "var(--space-3)" }}
-              >
-                Add as much free time as you can. Interviews are only scheduled
-                during the event&apos;s working hours.
-              </p>
             )}
           </div>
 
@@ -925,6 +917,21 @@ export default function CandidateEventDetailPage() {
           )}
         </div>
       )}
+
+      <div style={{ marginBottom: "var(--space-3)" }}>
+        <h2 className="card-title" style={{ margin: 0 }}>
+          Your availability
+        </h2>
+        {!isEventEnded && (
+          <p
+            className="page-description"
+            style={{ marginTop: "var(--space-1)" }}
+          >
+            Add as much free time as you can. Interviews are only scheduled
+            during the event&apos;s working hours.
+          </p>
+        )}
+      </div>
 
       <AvailabilityCalendar
         loadSlots={loadSlots}
