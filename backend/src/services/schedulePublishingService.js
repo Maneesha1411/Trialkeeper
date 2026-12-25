@@ -34,10 +34,11 @@ const compareAvailabilityLockOrder = (left, right) => {
   return compareNumericIds(left.id, right.id);
 };
 
-const mapPublishedBooking = (row, roomName = null) => ({
+const mapPublishedBooking = (row, roomName = null, interviewerName = null) => ({
   id: String(row.id),
   availabilityId: String(row.availability_id),
   interviewerId: row.interviewer_id,
+  interviewerName: interviewerName ?? row.interviewer_name ?? null,
   candidateId: row.candidate_id,
   startTime: row.start_time,
   endTime: row.end_time,
@@ -367,11 +368,14 @@ const publishDraftSchedule = async (pool, { scheduleId, coordinatorId }) => {
       [event.id, candidateIds]
     );
     const interviewersResult = await client.query(
-      `SELECT id, role, skill_tags
+      `SELECT id, name, role, skill_tags
        FROM users
        WHERE id = ANY($1::integer[])
        FOR SHARE`,
       [interviewerIds]
+    );
+    const interviewerNamesById = new Map(
+      interviewersResult.rows.map((row) => [String(row.id), row.name ?? null])
     );
 
     const workingHours = hoursResult.rows.map((row) => ({
@@ -827,7 +831,13 @@ const publishDraftSchedule = async (pool, { scheduleId, coordinatorId }) => {
           schedule.id,
         ]
       );
-      bookings.push(mapPublishedBooking(inserted.rows[0], roomName));
+      bookings.push(
+        mapPublishedBooking(
+          inserted.rows[0],
+          roomName,
+          interviewerNamesById.get(String(assignment.interviewer_id)) ?? null
+        )
+      );
 
       const roundLabel = assignment.round_id ? ` (${assignment.round_id})` : "";
       const roomLabel = roomName ? ` in ${roomName}` : "";

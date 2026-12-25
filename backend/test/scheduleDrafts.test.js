@@ -295,9 +295,13 @@ const runReadQuery = async (sql, values = [], targetDb = db) => {
         const room = (targetDb.rooms || []).find(
           (r) => String(r.id) === String(a.room_id)
         );
+        const interviewer = (targetDb.users || []).find(
+          (u) => String(u.id) === String(a.interviewer_id)
+        );
         return {
           ...a,
           room_name: room ? room.name : null,
+          interviewer_name: interviewer ? interviewer.name : null,
         };
       });
     return { rows };
@@ -460,7 +464,20 @@ beforeEach(() => {
           const found = db.assignments.find(
             (a) => String(a.id) === String(values[0]) && String(a.schedule_id) === String(values[1])
           );
-          return { rows: found ? [{ ...found }] : [] };
+          if (!found) {
+            return { rows: [] };
+          }
+          const interviewer = (db.users || []).find(
+            (u) => String(u.id) === String(found.interviewer_id)
+          );
+          return {
+            rows: [
+              {
+                ...found,
+                interviewer_name: interviewer ? interviewer.name : null,
+              },
+            ],
+          };
         }
         if (normalized.includes("FROM rooms WHERE id = $1 FOR SHARE")) {
           const found = (db.rooms || []).find((r) => String(r.id) === String(values[0]));
@@ -1922,4 +1939,140 @@ test("PATCH assignment room updates draft room, clears room, and rejects conflic
   assert.equal(clearBody.assignment.roomId, null);
   assert.equal(clearBody.assignment.roomName, null);
   assert.equal(db.assignments[0].room_id, null);
+});
+
+test("draft, schedule history detail, and room update return interviewerName and handle missing user gracefully", async () => {
+  db.users = [
+    { id: 31, name: "Jordan Lee" },
+    { id: 32, name: "Taylor Morgan" },
+  ];
+  db.rooms = [
+    { id: 1, name: "Alpha", location: "Floor 1", capacity: 4 },
+    { id: 2, name: "Beta", location: "Floor 2", capacity: 6 },
+  ];
+  db.schedules.push(
+    {
+      id: "1",
+      event_id: "5",
+      created_by: 1,
+      status: "published",
+      solver_status: "success",
+      message: "published v1",
+      version: 1,
+      published_at: "2027-01-01T01:00:00.000Z",
+      published_by: 1,
+      created_at: "2027-01-01T00:00:00.000Z",
+      updated_at: "2027-01-01T01:00:00.000Z",
+    },
+    {
+      id: "2",
+      event_id: "5",
+      created_by: 1,
+      status: "draft",
+      solver_status: "success",
+      message: "draft v2",
+      version: 2,
+      published_at: null,
+      published_by: null,
+      created_at: "2027-01-02T00:00:00.000Z",
+      updated_at: "2027-01-02T00:00:00.000Z",
+    }
+  );
+  db.assignments.push(
+    {
+      id: "10",
+      schedule_id: "1",
+      event_id: "5",
+      round_id: "screen",
+      candidate_id: "21",
+      interviewer_id: "31",
+      availability_id: "101",
+      room_id: "1",
+      start_time: "2027-01-04T09:00:00.000Z",
+      end_time: "2027-01-04T09:30:00.000Z",
+      created_at: "2027-01-01T00:00:00.000Z",
+    },
+    {
+      id: "11",
+      schedule_id: "2",
+      event_id: "5",
+      round_id: "screen",
+      candidate_id: "21",
+      interviewer_id: "31",
+      availability_id: "101",
+      room_id: "1",
+      start_time: "2027-01-04T09:00:00.000Z",
+      end_time: "2027-01-04T09:30:00.000Z",
+      created_at: "2027-01-02T00:00:00.000Z",
+    },
+    {
+      id: "12",
+      schedule_id: "2",
+      event_id: "5",
+      round_id: "system",
+      candidate_id: "22",
+      interviewer_id: "32",
+      availability_id: "102",
+      room_id: null,
+      start_time: "2027-01-04T09:30:00.000Z",
+      end_time: "2027-01-04T10:00:00.000Z",
+      created_at: "2027-01-02T00:00:00.000Z",
+    },
+    {
+      id: "13",
+      schedule_id: "2",
+      event_id: "5",
+      round_id: "final",
+      candidate_id: "23",
+      interviewer_id: "999",
+      availability_id: "103",
+      room_id: null,
+      start_time: "2027-01-04T10:00:00.000Z",
+      end_time: "2027-01-04T10:30:00.000Z",
+      created_at: "2027-01-02T00:00:00.000Z",
+    }
+  );
+
+  // 1. Open latest draft
+  const draftRes = await request("GET", "/api/events/5/schedules/latest", {
+    token: tokenFor(1, "coordinator"),
+  });
+  const draftBody = await draftRes.json();
+  assert.equal(draftRes.status, 200);
+  assert.deepEqual(
+    draftBody.schedule.assignments.map((a) => ({
+      interviewerId: a.interviewerId,
+      interviewerName: a.interviewerName,
+    })),
+    [
+      { interviewerId: "31", interviewerName: "Jordan Lee" },
+      { interviewerId: "32", interviewerName: "Taylor Morgan" },
+      { interviewerId: "999", interviewerName: null },
+    ]
+  );
+
+  // 2. Schedule history + open historical schedule by ID
+  const historyRes = await request("GET", "/api/events/5/schedules", {
+    token: tokenFor(1, "coordinator"),
+  });
+  assert.equal(historyRes.status, 200);
+  const histDetailRes = await request("GET", "/api/schedules/1", {
+    token: tokenFor(1, "coordinator"),
+  });
+  const histDetailBody = await histDetailRes.json();
+  assert.equal(histDetailRes.status, 200);
+  assert.equal(histDetailBody.schedule.assignments[0].interviewerId, "31");
+  assert.equal(histDetailBody.schedule.assignments[0].interviewerName, "Jordan Lee");
+
+  // 3. Change room preserves interviewerId and includes interviewerName
+  const patchRes = await request("PATCH", "/api/schedules/2/assignments/11/room", {
+    token: tokenFor(1, "coordinator"),
+    body: { roomId: "2" },
+  });
+  const patchBody = await patchRes.json();
+  assert.equal(patchRes.status, 200);
+  assert.equal(patchBody.assignment.roomId, "2");
+  assert.equal(patchBody.assignment.roomName, "Beta");
+  assert.equal(patchBody.assignment.interviewerId, "31");
+  assert.equal(patchBody.assignment.interviewerName, "Jordan Lee");
 });

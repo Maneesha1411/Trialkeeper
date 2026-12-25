@@ -41,13 +41,21 @@ const mapScheduleMetadata = (row) => ({
   updatedAt: row.updated_at,
 });
 
-const mapAssignment = (row, roomNameOverride = undefined) => ({
+const mapAssignment = (
+  row,
+  roomNameOverride = undefined,
+  interviewerNameOverride = undefined
+) => ({
   id: String(row.id),
   scheduleId: String(row.schedule_id),
   eventId: String(row.event_id),
   roundId: row.round_id,
   candidateId: String(row.candidate_id),
   interviewerId: String(row.interviewer_id),
+  interviewerName:
+    interviewerNameOverride !== undefined
+      ? interviewerNameOverride
+      : (row.interviewer_name ?? null),
   availabilityId: row.availability_id === null || row.availability_id === undefined
     ? null
     : String(row.availability_id),
@@ -78,10 +86,11 @@ const loadScheduleChildren = async (db, scheduleId) => {
   const [assignmentsResult, unscheduledResult] = await Promise.all([
     db.query(
       `SELECT sa.id, sa.schedule_id, sa.event_id, sa.round_id, sa.candidate_id,
-              sa.interviewer_id, sa.availability_id, sa.room_id,
-              r.name AS room_name,
+              sa.interviewer_id, u.name AS interviewer_name,
+              sa.availability_id, sa.room_id, r.name AS room_name,
               sa.start_time, sa.end_time, sa.created_at
        FROM schedule_assignments sa
+       LEFT JOIN users u ON u.id = sa.interviewer_id
        LEFT JOIN rooms r ON r.id = sa.room_id
        WHERE sa.schedule_id = $1
        ORDER BY sa.start_time, sa.candidate_id, sa.round_id, sa.id`,
@@ -586,20 +595,23 @@ const updateDraftAssignmentRoom = async (
     }
 
     const assignmentResult = await client.query(
-      `SELECT id, schedule_id, event_id, round_id, candidate_id, interviewer_id,
-              availability_id, room_id, start_time, end_time,
-              start_time::text AS start_time_exact,
-              end_time::text AS end_time_exact
-       FROM schedule_assignments
-       WHERE id = $1
-         AND schedule_id = $2
-       FOR UPDATE`,
+      `SELECT sa.id, sa.schedule_id, sa.event_id, sa.round_id, sa.candidate_id,
+              sa.interviewer_id, u.name AS interviewer_name,
+              sa.availability_id, sa.room_id, sa.start_time, sa.end_time,
+              sa.start_time::text AS start_time_exact,
+              sa.end_time::text AS end_time_exact
+       FROM schedule_assignments sa
+       LEFT JOIN users u ON u.id = sa.interviewer_id
+       WHERE sa.id = $1
+         AND sa.schedule_id = $2
+       FOR UPDATE OF sa`,
       [assignmentId, scheduleId]
     );
     if (assignmentResult.rows.length === 0) {
       throw createHttpError(404, "ASSIGNMENT_NOT_FOUND", "Schedule assignment not found.");
     }
     const assignment = assignmentResult.rows[0];
+    const resolvedInterviewerName = assignment.interviewer_name ?? null;
     const startExact = assignment.start_time_exact ?? assignment.start_time;
     const endExact = assignment.end_time_exact ?? assignment.end_time;
 
@@ -659,7 +671,11 @@ const updateDraftAssignmentRoom = async (
     );
 
     await client.query("COMMIT");
-    return mapAssignment(updatedResult.rows[0], resolvedRoomName);
+    return mapAssignment(
+      updatedResult.rows[0],
+      resolvedRoomName,
+      resolvedInterviewerName
+    );
   } catch (error) {
     try {
       await client.query("ROLLBACK");

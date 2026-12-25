@@ -100,7 +100,7 @@ beforeEach(() => {
     candidates: [
       { candidate_id: 21, start_time: new Date("2027-01-04T09:00:00Z"), end_time: new Date("2027-01-04T12:00:00Z") },
     ],
-    interviewers: [{ interviewer_id: 31, skill_tags: [" JavaScript "] }],
+    interviewers: [{ interviewer_id: 31, interviewer_name: "Jordan Lee", skill_tags: [" JavaScript "] }],
     interviewerAvailability: [
       { interviewer_id: 31, start_time: new Date("2027-01-04T09:00:00Z"), end_time: new Date("2027-01-04T12:00:00Z") },
     ],
@@ -865,4 +865,83 @@ test("all-past interviewer availability returns 200 unschedulable when configura
   assert.equal(result.unscheduled.length, 1);
   assert.equal(result.unscheduled[0].candidateId, "21");
   assert.equal(result.unscheduled[0].reasonCode, "NO_COMPATIBLE_ASSIGNMENT");
+});
+
+test("generateSchedule includes interviewerName alongside interviewerId for multiple interviewers", async () => {
+  fixture.rounds = [
+    {
+      round_id: "screen",
+      round_order: 1,
+      duration_minutes: 30,
+      required_skills: ["JavaScript"],
+    },
+    {
+      round_id: "system",
+      round_order: 2,
+      duration_minutes: 30,
+      required_skills: ["Architecture"],
+    },
+  ];
+  fixture.interviewers = [
+    { interviewer_id: 31, interviewer_name: "Jordan Lee", skill_tags: ["JavaScript"] },
+    { interviewer_id: 32, interviewer_name: "Taylor Morgan", skill_tags: ["Architecture"] },
+  ];
+  fixture.interviewerAvailability = [
+    {
+      interviewer_id: 31,
+      start_time: new Date("2027-01-04T09:00:00Z"),
+      end_time: new Date("2027-01-04T12:00:00Z"),
+    },
+    {
+      interviewer_id: 32,
+      start_time: new Date("2027-01-04T09:00:00Z"),
+      end_time: new Date("2027-01-04T12:00:00Z"),
+    },
+  ];
+
+  global.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        status: "success",
+        message: "All required interviews were scheduled.",
+        schedule: [
+          {
+            candidateId: "21",
+            roundId: "screen",
+            interviewerId: "31",
+            startTime: "2027-01-04T09:00:00.000Z",
+            endTime: "2027-01-04T09:30:00.000Z",
+          },
+          {
+            candidateId: "21",
+            roundId: "system",
+            interviewerId: "32",
+            startTime: "2027-01-04T09:30:00.000Z",
+            endTime: "2027-01-04T10:00:00.000Z",
+          },
+        ],
+        unscheduled: [],
+        errors: [],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } }
+    );
+
+  const response = await request("POST", "/api/schedules/generate", {
+    token: tokenFor(1, "coordinator"),
+    body: { eventId: "5" },
+  });
+  const body = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(body.schedule.length, 2);
+  assert.deepEqual(
+    body.schedule.map((item) => ({
+      interviewerId: item.interviewerId,
+      interviewerName: item.interviewerName,
+    })),
+    [
+      { interviewerId: "31", interviewerName: "Jordan Lee" },
+      { interviewerId: "32", interviewerName: "Taylor Morgan" },
+    ]
+  );
 });
