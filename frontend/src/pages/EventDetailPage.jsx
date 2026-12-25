@@ -4,6 +4,10 @@ import { api, USE_MOCKS } from "../api/client";
 import { AlertBanner } from "../components/AlertBanner";
 import { ConfirmModal } from "../components/ConfirmModal";
 import { EmptyState, ErrorState, LoadingState } from "../components/StatusViews";
+import {
+  formatDisplayDateFromIso,
+  formatDisplayDateRange,
+} from "../utils/dateFormat";
 
 const DAYS_ORDER = [
   "MONDAY",
@@ -60,17 +64,7 @@ function getEventDayKey(isoString, timeZone) {
 }
 
 function formatDayHeading(isoString, timeZone) {
-  try {
-    return new Intl.DateTimeFormat(undefined, {
-      timeZone,
-      weekday: "short",
-      day: "numeric",
-      month: "short",
-      year: "numeric",
-    }).format(new Date(isoString));
-  } catch {
-    return isoString.slice(0, 10);
-  }
+  return formatDisplayDateFromIso(isoString, timeZone);
 }
 
 function formatTimeRangeInZone(startIso, endIso, timeZone) {
@@ -646,7 +640,7 @@ export function EventDetailPage() {
     }
 
     if (!roundIdInput.trim()) {
-      setActionError("Round ID / name is required.");
+      setActionError("Round name is required.");
       return;
     }
 
@@ -1221,7 +1215,7 @@ export function EventDetailPage() {
 
             <div className="event-meta-pills">
               <span className="meta-pill">
-                {event.startDate} to {event.endDate}
+                {formatDisplayDateRange(event.startDate, event.endDate)}
               </span>
               <span className="meta-pill">{event.timeZone}</span>
               <span className="meta-pill">
@@ -1458,7 +1452,7 @@ export function EventDetailPage() {
 
               <div className="form-field">
                 <label className="form-label" htmlFor="edit-ev-tz">
-                  Timezone (IANA)
+                  Timezone
                 </label>
                 <input
                   id="edit-ev-tz"
@@ -1740,7 +1734,7 @@ export function EventDetailPage() {
             <form className="form-stack" onSubmit={handleSaveRound}>
               <div className="form-field">
                 <label className="form-label" htmlFor="round-id">
-                  Round ID / name
+                  Round name
                 </label>
                 <input
                   id="round-id"

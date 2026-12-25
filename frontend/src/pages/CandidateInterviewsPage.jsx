@@ -4,17 +4,13 @@ import { api } from "../api/client";
 import { AlertBanner } from "../components/AlertBanner";
 import { ConfirmModal } from "../components/ConfirmModal";
 import { EmptyState, ErrorState, LoadingState } from "../components/StatusViews";
+import { formatDisplayDateFromIso } from "../utils/dateFormat";
 import { downloadBookingIcs } from "../utils/ics";
 
 function formatInterviewDateTime(startIso, endIso) {
   const start = new Date(startIso);
   const end = new Date(endIso);
-  const datePart = start.toLocaleDateString(undefined, {
-    weekday: "short",
-    day: "numeric",
-    month: "short",
-    year: "numeric",
-  });
+  const datePart = formatDisplayDateFromIso(startIso);
   const startTime = start.toLocaleTimeString(undefined, {
     hour: "2-digit",
     minute: "2-digit",

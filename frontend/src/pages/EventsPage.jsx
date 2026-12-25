@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { api } from "../api/client";
 import { AlertBanner } from "../components/AlertBanner";
 import { EmptyState, ErrorState, LoadingState } from "../components/StatusViews";
+import { formatDisplayDateRange } from "../utils/dateFormat";
 import { getBrowserTimeZone } from "../utils/timezone";
 
 const COMMON_TIMEZONES = [
@@ -250,7 +251,8 @@ export function EventsPage() {
                       </span>
                     </div>
                     <p className="event-meta">
-                      {ev.startDate} to {ev.endDate} &middot; {ev.timeZone}
+                      {formatDisplayDateRange(ev.startDate, ev.endDate)} &middot;{" "}
+                      {ev.timeZone}
                     </p>
                     <p className="event-meta">
                       Buffers: {ev.candidateBufferMinutes}m candidate /{" "}
@@ -292,7 +294,7 @@ export function EventsPage() {
 
             <div className="form-field">
               <label className="form-label" htmlFor="event-tz">
-                Timezone (IANA)
+                Timezone
               </label>
               <input
                 id="event-tz"

@@ -6,6 +6,10 @@ import { AvailabilityCalendar } from "../components/AvailabilityCalendar";
 import { EmptyState, ErrorState, LoadingState } from "../components/StatusViews";
 import { useAuth } from "../context/AuthContext";
 import {
+  formatDisplayDateFromIso,
+  formatDisplayDateRange,
+} from "../utils/dateFormat";
+import {
   doTimeZonesDifferForEvent,
   getBrowserTimeZone,
 } from "../utils/timezone";
@@ -41,17 +45,7 @@ function getEventDayKey(isoString, timeZone) {
 }
 
 function formatDayHeading(isoString, timeZone) {
-  try {
-    return new Intl.DateTimeFormat(undefined, {
-      timeZone,
-      weekday: "short",
-      day: "numeric",
-      month: "short",
-      year: "numeric",
-    }).format(new Date(isoString));
-  } catch {
-    return isoString.slice(0, 10);
-  }
+  return formatDisplayDateFromIso(isoString, timeZone);
 }
 
 function formatTimeRangeInZone(startIso, endIso, timeZone) {
@@ -239,7 +233,7 @@ export default function CandidateEventDetailPage() {
     );
 
     const note = differs
-      ? `Your browser timezone (${userTz}) differs from the event timezone (${event.timeZone}). Calendar times are shown in your local timezone, while event dates (${event.startDate} to ${event.endDate}) are in ${event.timeZone}.`
+      ? `Your browser timezone (${userTz}) differs from the event timezone (${event.timeZone}). Calendar times are shown in your local timezone, while event dates (${formatDisplayDateRange(event.startDate, event.endDate)}) are in ${event.timeZone}.`
       : "";
 
     return {
@@ -633,7 +627,7 @@ export default function CandidateEventDetailPage() {
 
             <div className="event-meta-pills">
               <span className="meta-pill">
-                {event.startDate} to {event.endDate}
+                {formatDisplayDateRange(event.startDate, event.endDate)}
               </span>
               <span className="meta-pill">
                 Event timezone: {event.timeZone}
@@ -664,27 +658,10 @@ export default function CandidateEventDetailPage() {
         </div>
       </div>
 
-      <AvailabilityCalendar
-        loadSlots={loadSlots}
-        createSlot={createSlot}
-        deleteSlot={deleteSlot}
-        initialDate={initialDate}
-        minDate={event.startDate}
-        maxDate={event.endDate}
-        eventTimeZone={event.timeZone}
-        readOnly={isEventEnded}
-        timezoneNote={timezoneNote}
-        emptyMessage={
-          isEventEnded
-            ? "No availability slots were recorded for this event."
-            : "No availability slots yet. Drag on the calendar or use the form to add your free time."
-        }
-      />
-
       {!isEventEnded && (
         <div
           className="schedule-workspace-card"
-          style={{ marginTop: "var(--space-6)" }}
+          style={{ marginBottom: "var(--space-6)" }}
         >
           <div className="schedule-workspace-header">
             <div className="schedule-workspace-title-wrap">
@@ -948,6 +925,23 @@ export default function CandidateEventDetailPage() {
           )}
         </div>
       )}
+
+      <AvailabilityCalendar
+        loadSlots={loadSlots}
+        createSlot={createSlot}
+        deleteSlot={deleteSlot}
+        initialDate={initialDate}
+        minDate={event.startDate}
+        maxDate={event.endDate}
+        eventTimeZone={event.timeZone}
+        readOnly={isEventEnded}
+        timezoneNote={timezoneNote}
+        emptyMessage={
+          isEventEnded
+            ? "No availability slots were recorded for this event."
+            : "No availability slots yet. Drag on the calendar or use the form to add your free time."
+        }
+      />
     </div>
   );
 }

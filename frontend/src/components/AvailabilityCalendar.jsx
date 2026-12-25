@@ -3,6 +3,10 @@ import FullCalendar from "@fullcalendar/react";
 import timeGridPlugin from "@fullcalendar/timegrid";
 import listPlugin from "@fullcalendar/list";
 import interactionPlugin from "@fullcalendar/interaction";
+import {
+  formatDisplayDate,
+  formatDisplayDateFromIso,
+} from "../utils/dateFormat";
 import { getBrowserTimeZone } from "../utils/timezone";
 import { AlertBanner } from "./AlertBanner";
 import { ConfirmModal } from "./ConfirmModal";
@@ -21,12 +25,7 @@ function toLocalDateTimeInput(date) {
 function formatSlotRange(startIso, endIso) {
   const start = new Date(startIso);
   const end = new Date(endIso);
-  const datePart = start.toLocaleDateString(undefined, {
-    weekday: "short",
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-  });
+  const datePart = formatDisplayDateFromIso(startIso);
   const startTime = start.toLocaleTimeString(undefined, {
     hour: "2-digit",
     minute: "2-digit",
@@ -269,7 +268,9 @@ export function AvailabilityCalendar({
         eventTimeZone
       )
     ) {
-      setActionError(`Choose a time between ${minDate} and ${maxDate}.`);
+      setActionError(
+        `Choose a time between ${formatDisplayDate(minDate)} and ${formatDisplayDate(maxDate)}.`
+      );
       selectInfo.view.calendar.unselect();
       return;
     }
@@ -324,7 +325,9 @@ export function AvailabilityCalendar({
       maxDate &&
       !isWithinEventRange(startDate, endDate, minDate, maxDate, eventTimeZone)
     ) {
-      setActionError(`Choose a time between ${minDate} and ${maxDate}.`);
+      setActionError(
+        `Choose a time between ${formatDisplayDate(minDate)} and ${formatDisplayDate(maxDate)}.`
+      );
       return;
     }
 
