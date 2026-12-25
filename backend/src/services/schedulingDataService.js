@@ -112,7 +112,7 @@ const loadSchedulingContext = async (pool, eventId, coordinatorId, { now } = {})
         [eventId, event.range_start, event.range_end]
       ),
       pool.query(
-        `SELECT DISTINCT u.id AS interviewer_id, u.skill_tags
+        `SELECT DISTINCT u.id AS interviewer_id, u.name AS interviewer_name, u.skill_tags
          FROM users u
          JOIN interviewer_availability a ON a.interviewer_id = u.id
          WHERE u.role = 'interviewer'
@@ -316,6 +316,13 @@ const loadSchedulingContext = async (pool, eventId, coordinatorId, { now } = {})
     })),
   };
 
+  const interviewerNamesById = Object.fromEntries(
+    interviewersResult.rows.map((row) => [
+      String(row.interviewer_id),
+      row.interviewer_name ?? null,
+    ])
+  );
+
   return {
     now: new Date(nowMs).toISOString(),
     solverRequest: {
@@ -331,6 +338,7 @@ const loadSchedulingContext = async (pool, eventId, coordinatorId, { now } = {})
     eligibleCandidates,
     excludedCandidates,
     eligibleInterviewers,
+    interviewerNamesById,
   };
 };
 

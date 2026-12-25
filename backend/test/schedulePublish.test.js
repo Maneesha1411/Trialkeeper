@@ -1227,3 +1227,52 @@ test("maps 23P01 room exclusion violation to 409 and rolls back bookings and not
   assert.equal(db.notifications.length, 0);
   assert.equal(db.schedules[0].status, "draft");
 });
+
+test("publishSchedule includes interviewerName alongside interviewerId for multiple interviewers", async () => {
+  db.users = [
+    { id: 31, name: "Jordan Lee", role: "interviewer", skill_tags: ["JavaScript"] },
+    { id: 32, name: "Taylor Morgan", role: "interviewer", skill_tags: ["JavaScript"] },
+  ];
+  db.enrollments.push({ event_id: "5", candidate_id: 22 });
+  db.candidateAvailability.push({
+    event_id: "5",
+    candidate_id: 22,
+    start_time_exact: "2027-01-04 09:00:00+00",
+    end_time_exact: "2027-01-04 12:00:00+00",
+  });
+  db.interviewerAvailability.push({
+    id: "102",
+    interviewer_id: 32,
+    start_time_exact: "2027-01-04 09:00:00+00",
+    end_time_exact: "2027-01-04 12:00:00+00",
+  });
+  db.assignments.push({
+    id: "11",
+    schedule_id: "1",
+    event_id: "5",
+    round_id: "screen",
+    candidate_id: 22,
+    interviewer_id: 32,
+    availability_id: "102",
+    start_time: new Date("2027-01-04T09:00:00Z"),
+    end_time: new Date("2027-01-04T09:30:00Z"),
+    start_time_exact: "2027-01-04 09:00:00+00",
+    end_time_exact: "2027-01-04 09:30:00+00",
+  });
+
+  const res = await request("POST", "/api/schedules/1/publish", { token: tokenFor(1) });
+  const body = await res.json();
+
+  assert.equal(res.status, 200);
+  assert.equal(body.bookings.length, 2);
+  assert.deepEqual(
+    body.bookings.map((b) => ({
+      interviewerId: String(b.interviewerId),
+      interviewerName: b.interviewerName,
+    })),
+    [
+      { interviewerId: "31", interviewerName: "Jordan Lee" },
+      { interviewerId: "32", interviewerName: "Taylor Morgan" },
+    ]
+  );
+});

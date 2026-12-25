@@ -162,6 +162,7 @@ const generateSchedule = async (req, res) => {
       eligibleCandidates,
       excludedCandidates,
       eligibleInterviewers,
+      interviewerNamesById = {},
     } = context;
 
     const excludedEntries = buildUnscheduledEntries(
@@ -255,6 +256,7 @@ const generateSchedule = async (req, res) => {
       );
     }
 
+    let roomNamesById = null;
     if (
       Array.isArray(finalResponse.schedule) &&
       finalResponse.schedule.some(
@@ -262,15 +264,26 @@ const generateSchedule = async (req, res) => {
       )
     ) {
       const roomsResult = await pool.query(`SELECT id, name FROM rooms`);
-      const roomNamesById = new Map(
+      roomNamesById = new Map(
         roomsResult.rows.map((r) => [String(r.id), r.name])
       );
+    }
+
+    if (Array.isArray(finalResponse.schedule) && finalResponse.schedule.length > 0) {
       finalResponse.schedule = finalResponse.schedule.map((item) => ({
         ...item,
-        roomName:
-          item.roomId !== undefined && item.roomId !== null
-            ? roomNamesById.get(String(item.roomId)) ?? null
+        interviewerName:
+          item.interviewerId !== undefined && item.interviewerId !== null
+            ? (interviewerNamesById[String(item.interviewerId)] ?? null)
             : null,
+        ...(roomNamesById
+          ? {
+              roomName:
+                item.roomId !== undefined && item.roomId !== null
+                  ? (roomNamesById.get(String(item.roomId)) ?? null)
+                  : null,
+            }
+          : {}),
       }));
     }
 
