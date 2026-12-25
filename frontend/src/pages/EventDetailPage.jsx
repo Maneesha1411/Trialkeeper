@@ -979,6 +979,10 @@ export function EventDetailPage() {
                   ...item,
                   roomId: res.assignment.roomId,
                   roomName: res.assignment.roomName,
+                  interviewerName:
+                    res.assignment.interviewerName ??
+                    item.interviewerName ??
+                    null,
                 }
               : item
           ),
@@ -2539,7 +2543,8 @@ export function EventDetailPage() {
                                 </div>
                               )}
                               <span className="status-badge status-badge-inactive">
-                                Interviewer #{item.interviewerId}
+                                {item.interviewerName ||
+                                  `Interviewer #${item.interviewerId}`}
                               </span>
                             </div>
                           </div>

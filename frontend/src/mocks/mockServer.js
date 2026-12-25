@@ -1914,6 +1914,9 @@ export async function handleMockRequest(path, options = {}) {
       BOOKINGS_STORAGE_KEY,
       createInitialBookings
     );
+    const mockUsers = loadUsers();
+    const interviewerUser = mockUsers.find((u) => String(u.id) === "2");
+    const defaultInterviewerName = interviewerUser?.name || null;
     const defaultRoom = rooms[0] || { id: "1", name: "Room A - Cedar" };
     const secondRoom = rooms[1] || defaultRoom;
 
@@ -1945,6 +1948,7 @@ export async function handleMockRequest(path, options = {}) {
           candidateId: String(en.candidateId),
           roundId: round.roundId,
           interviewerId: "2",
+          interviewerName: defaultInterviewerName,
           roomId: String(chosenRoom.id),
           roomName: chosenRoom.name,
           startTime: startIso,
@@ -1993,6 +1997,7 @@ export async function handleMockRequest(path, options = {}) {
           roundId: item.roundId,
           candidateId: String(item.candidateId),
           interviewerId: String(item.interviewerId),
+          interviewerName: item.interviewerName ?? null,
           availabilityId: "1",
           roomId: item.roomId ?? null,
           roomName: item.roomName ?? null,
@@ -2167,7 +2172,18 @@ export async function handleMockRequest(path, options = {}) {
             },
           });
         }
-        return jsonResponse(200, { schedule: drafts[0] });
+        const users = loadUsers();
+        const latestDraft = {
+          ...drafts[0],
+          assignments: (drafts[0].assignments || []).map((a) => ({
+            ...a,
+            interviewerName:
+              a.interviewerName ??
+              users.find((u) => String(u.id) === String(a.interviewerId))?.name ??
+              null,
+          })),
+        };
+        return jsonResponse(200, { schedule: latestDraft });
       }
 
       const history = schedules
@@ -2210,7 +2226,18 @@ export async function handleMockRequest(path, options = {}) {
     }
 
     if (scheduleByIdMatch && method === "GET") {
-      return jsonResponse(200, { schedule: found });
+      const users = loadUsers();
+      const enrichedSchedule = {
+        ...found,
+        assignments: (found.assignments || []).map((a) => ({
+          ...a,
+          interviewerName:
+            a.interviewerName ??
+            users.find((u) => String(u.id) === String(a.interviewerId))?.name ??
+            null,
+        })),
+      };
+      return jsonResponse(200, { schedule: enrichedSchedule });
     }
 
     if (scheduleByIdMatch && method === "DELETE") {
@@ -2391,8 +2418,15 @@ export async function handleMockRequest(path, options = {}) {
         nextRoomName = room.name;
       }
 
+      const users = loadUsers();
       const updatedAssignment = {
         ...targetAssignment,
+        interviewerName:
+          targetAssignment.interviewerName ??
+          users.find(
+            (u) => String(u.id) === String(targetAssignment.interviewerId)
+          )?.name ??
+          null,
         roomId: nextRoomId,
         roomName: nextRoomName,
       };

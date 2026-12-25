@@ -206,6 +206,7 @@ export function normalizeScheduleDraft(raw) {
           ? String(item.roomId)
           : null,
       roomName: item.roomName ?? null,
+      interviewerName: item.interviewerName ?? null,
     })),
     unscheduled: Array.isArray(raw.unscheduled) ? raw.unscheduled : [],
     errors: Array.isArray(raw.errors) ? raw.errors : [],
@@ -623,6 +624,7 @@ export const api = {
         roomId:
           a.roomId !== undefined && a.roomId !== null ? String(a.roomId) : null,
         roomName: a.roomName ?? null,
+        interviewerName: a.interviewerName ?? null,
       },
     };
   },
